@@ -9,8 +9,8 @@ async function main() {
   if (process.env.MINUTEGATE_REALBOX !== "stripe-sandbox" || !file || !["start","verify"].includes(action)) {
     throw new Error("Usage: MINUTEGATE_REALBOX=stripe-sandbox npm run sandbox:stripe -- start|verify <disposable-db>");
   }
-  const adapter = new StripeTestAdapter(process.env.STRIPE_TEST_SECRET_KEY ?? "");
   const store = new QuoteStore(resolve(file));
+  const adapter = new StripeTestAdapter(process.env.STRIPE_TEST_SECRET_KEY ?? "", store);
   const id = "stripe-" + (await import("node:crypto")).createHash("sha256")
     .update(resolve(file)).digest("hex").slice(0,32);
   try {

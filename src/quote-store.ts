@@ -18,6 +18,12 @@ export interface PaymentAttempt {
   providerId: string;
   expiresAt: number;
 }
+export interface CheckoutStart {
+  quoteId: string;
+  billerId: string;
+  method: string;
+  idempotencyKey: string;
+}
 
 type StoreErrorCode = "capacity" | "duplicate_quote" | "unknown_quote" | "settlement_mismatch" |
   "payment_already_used" | "quote_already_fulfilled" | "attempt_conflict";
@@ -51,6 +57,14 @@ export class QuoteStore {
           expiresAt INTEGER NOT NULL,
           PRIMARY KEY(quoteId, method),
           UNIQUE(method, providerId)
+        );
+        CREATE TABLE IF NOT EXISTS checkout_starts (
+          quoteId TEXT NOT NULL REFERENCES quotes(id),
+          billerId TEXT NOT NULL,
+          method TEXT NOT NULL,
+          idempotencyKey TEXT NOT NULL,
+          PRIMARY KEY(quoteId, billerId, method),
+          UNIQUE(method, idempotencyKey)
         );
         CREATE TABLE IF NOT EXISTS receipts (
           id TEXT PRIMARY KEY NOT NULL,
@@ -92,6 +106,32 @@ export class QuoteStore {
   getAttempt(quoteId: string, method: string): PaymentAttempt | undefined {
     return this.db.prepare("SELECT * FROM payment_attempts WHERE quoteId = ? AND method = ?")
       .get(quoteId, method) as PaymentAttempt | undefined;
+  }
+
+  getCheckoutStart(quoteId: string, billerId: string, method: string): CheckoutStart | undefined {
+    return this.db.prepare(
+      "SELECT * FROM checkout_starts WHERE quoteId = ? AND billerId = ? AND method = ?",
+    ).get(quoteId, billerId, method) as CheckoutStart | undefined;
+  }
+
+  recordCheckoutStart(quoteId: string, billerId: string, method: string, idempotencyKey: string): CheckoutStart {
+    return this.db.transaction(() => {
+      const quote = this.get(quoteId);
+      if (!quote) throw new QuoteStoreError("unknown_quote");
+      if (quote.billerId !== billerId || !quote.methods.includes(method) ||
+          typeof idempotencyKey !== "string" ||
+          !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(idempotencyKey)) {
+        throw new QuoteStoreError("attempt_conflict");
+      }
+      const prior = this.getCheckoutStart(quoteId, billerId, method);
+      if (prior) {
+        if (prior.idempotencyKey !== idempotencyKey) throw new QuoteStoreError("attempt_conflict");
+        return prior;
+      }
+      this.db.prepare(`INSERT INTO checkout_starts (quoteId, billerId, method, idempotencyKey)
+        VALUES (?, ?, ?, ?)`).run(quoteId, billerId, method, idempotencyKey);
+      return { quoteId, billerId, method, idempotencyKey };
+    }).immediate();
   }
 
   recordAttempt(quoteId: string, method: string, providerId: string, expiresAt: number): PaymentAttempt {

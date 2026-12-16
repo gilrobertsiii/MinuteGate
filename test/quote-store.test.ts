@@ -25,9 +25,14 @@ test("separate store handles and a restart see the same entitlement", (t) => {
   const b = new QuoteStore(path);
   let receipt;
   let attempt;
+  let checkoutStart;
   try {
     a.issue(quote);
     assert.deepEqual(b.get(quote.id), quote);
+    checkoutStart = a.recordCheckoutStart(quote.id, quote.billerId, "mock", "idem-key-1");
+    assert.deepEqual(b.getCheckoutStart(quote.id, quote.billerId, "mock"), checkoutStart);
+    assert.deepEqual(b.recordCheckoutStart(quote.id, quote.billerId, "mock", "idem-key-1"), checkoutStart);
+    assert.throws(() => b.recordCheckoutStart(quote.id, quote.billerId, "mock", "idem-key-2"), { code: "attempt_conflict" });
     attempt = a.recordAttempt(quote.id, "mock", "test-session", 1900);
     assert.deepEqual(b.recordAttempt(quote.id, "mock", "test-session", 1900), attempt);
     assert.throws(() => b.recordAttempt(quote.id, "mock", "second-session", 1900), { code: "attempt_conflict" });
@@ -41,6 +46,7 @@ test("separate store handles and a restart see the same entitlement", (t) => {
   try {
     assert.deepEqual(c.lookupReceipt(quote.id), receipt);
     assert.deepEqual(c.getAttempt(quote.id, "mock"), attempt);
+    assert.deepEqual(c.getCheckoutStart(quote.id, quote.billerId, "mock"), checkoutStart);
   } finally {
     c.close();
   }

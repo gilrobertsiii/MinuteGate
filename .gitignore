@@ -3,3 +3,5 @@ dist/
 .env*
 !.env.example
 *.log
+
+minutegate-0.1-evidence.json

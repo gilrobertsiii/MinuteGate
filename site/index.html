@@ -10,12 +10,12 @@
     <title>MinuteGate</title>
     <meta
       name="description"
-      content="MinuteGate is an open-source protocol for per-minute, gated access. Developer docs and quickstart."
+      content="MinuteGate is an open-source protocol for prepaid, gated access. Developer docs and quickstart."
     />
     <meta property="og:title" content="MinuteGate" />
     <meta
       property="og:description"
-      content="Open-source protocol for per-minute, gated access. FanParking.Space and AIParking are the first applications built on it."
+      content="Open-source protocol for prepaid, gated access. FanParking.Space and AIParking are prototype use cases, not live integrations."
     />
     <meta property="og:type" content="website" />
     <meta property="og:url" content="https://minutegate.dev/" />
@@ -24,7 +24,7 @@
     <meta property="og:image:height" content="630" />
     <meta
       property="og:image:alt"
-      content="MinuteGate wordmark on an ink background: open-source protocol for per-minute, gated access."
+      content="MinuteGate wordmark on an ink background: open-source protocol for prepaid, gated access."
     />
     <meta name="twitter:card" content="summary_large_image" />
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
@@ -79,8 +79,8 @@
             <p class="eyebrow">Open-source protocol</p>
             <h1 id="hero-heading">MinuteGate</h1>
             <p class="lead">
-              MinuteGate is an open-source protocol for per-minute, gated access.
-              FanParking.Space and AIParking are the first applications built on it.
+              MinuteGate is an open-source protocol for prepaid, gated access.
+              FanParking.Space and AIParking are prototype use cases, not live integrations.
             </p>
             <p>Sandbox only; no real money moves.</p>
             <p>
@@ -192,19 +192,20 @@ GET https://api.example.test/v1/resource
       <section class="section" aria-labelledby="pricing-heading">
         <div class="container split">
           <div>
-            <p class="eyebrow">Metering</p>
-            <h2 id="pricing-heading">Per-minute pricing</h2>
+            <p class="eyebrow">Pricing</p>
+            <h2 id="pricing-heading">Fixed prepaid quotes</h2>
             <p class="lead">
-              Bill by the minute, not by the month. You publish a rate; clients consume
-              time in one-minute increments while a session stays open.
+              A quote can price a session or a fixed number of minutes. The amount is
+              calculated and paid before access is granted.
             </p>
             <p>
-              A tick on the meter marks each elapsed minute. In version 0.1 each session is paid up front; settling totals when the session ends is planned for a later version. No flat monthly gate for short agent jobs.
+              This example shows a fixed three-minute quote, not an elapsed-time meter.
+              Usage-based settlement is not implemented.
             </p>
-            <div class="meter-demo" role="img" aria-label="Sample per-minute meter">
+            <div class="meter-demo" role="img" aria-label="Illustration of a fixed three-minute quote">
               <div class="meter-demo__label">
-                <span>Session meter</span>
-                <span>03:00</span>
+                <span>Quoted duration</span>
+                <span>3 minutes</span>
               </div>
               <div class="meter">
                 <div class="meter__fill"></div>
@@ -244,9 +245,8 @@ GET https://api.example.test/v1/resource
             <p class="eyebrow">Machine clients</p>
             <h2 id="agents-heading">Agents</h2>
             <p class="lead">
-              Machine clients can pay per minute over HTTP. MinuteGate targets agents,
-              workers, and scripts that need short, metered access without a human-facing
-              flow.
+              Agents and scripts can request a fixed prepaid quote and retry after payment.
+              The PayPal sandbox requires buyer approval; the local mock simulates that step.
             </p>
             <p>
               Gateways expose the same protocol to bots and services. You keep policy in

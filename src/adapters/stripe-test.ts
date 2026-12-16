@@ -12,7 +12,7 @@ interface Session {
   amount_total?: number;
   status?: string;
   payment_status?: string;
-  payment_intent?: { latest_charge?: { id: string; paid: boolean; captured: boolean; status: string; created: number; livemode: boolean; amount_captured: number; currency: string } };
+  payment_intent?: { latest_charge?: { id: string; paid: boolean; captured: boolean; status: string; created: number; livemode: boolean; amount_captured: number; currency: string; refunded?: boolean; amount_refunded?: number; disputed?: boolean } };
 }
 export const STRIPE_TEST = "stripe-test";
 const testSessionId = /^cs_test_[A-Za-z0-9_]{1,240}$/;
@@ -82,6 +82,7 @@ export class StripeTestAdapter implements PaymentAdapter {
     if (s.status !== "complete" || s.payment_status !== "paid") return { status:"pending" };
     const c = s.payment_intent?.latest_charge;
     if (!c || c.livemode !== false || !c.paid || !c.captured || c.status !== "succeeded" ||
+        c.refunded || (c.amount_refunded ?? 0) > 0 || c.disputed ||
         c.amount_captured !== q.amountMinor || c.currency !== "usd" || !Number.isSafeInteger(c.created)) return { status:"failed" };
     return {status:"settled", transactionId:c.id, quoteId:q.id, billerId:q.billerId, payeeId:q.payeeId,
       resourceId:q.resourceId, method:STRIPE_TEST, currency:"USD", amountMinor:q.amountMinor, settledAt:c.created*1000};

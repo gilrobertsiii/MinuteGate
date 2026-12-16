@@ -45,3 +45,30 @@ test("two billers quote and fulfill over HTTP; pending, wrong biller and restart
     for (const res of results) { assert.equal(res.status,200); assert.deepEqual(await res.json(),receipt); }
   } finally { if(server.listening) await stop(); rmSync(tmp,{recursive:true,force:true}); }
 });
+
+test("a proof settled for one biller cannot fulfil another", async () => {
+  const tmp = mkdtempSync(join(tmpdir(),"mg-gate-"));
+  const payments = syntheticMockPayments();
+  const store = new QuoteStore(join(tmp,"gate.sqlite"));
+  const server = await startSandboxGate(store,payments.adapters);
+  const url = () => "http://127.0.0.1:" + (server.address() as {port:number}).port;
+  const send = (biller:string,quoteId:string,proof:string) => fetch(url()+"/sandbox/"+biller,{
+    method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({quoteId,method:"mock",proof})
+  });
+  try {
+    const [api, parking] = await Promise.all(["api","parking"].map(async (biller)=>{
+      const res = await fetch(url()+"/sandbox/"+biller);
+      assert.equal(res.status,402);
+      return await res.json() as Quote;
+    }));
+    const paid = payments.settle(api);
+    const cross = await send("parking", parking.id, paid);
+    assert.equal(cross.status, 409);
+    assert.deepEqual(await cross.json(), {status:"failed"});
+    assert.equal((await send("api", api.id, paid)).status, 200);
+  } finally {
+    if (server.listening) { server.close(); await once(server,"close"); }
+    store.close();
+    rmSync(tmp,{recursive:true,force:true});
+  }
+});

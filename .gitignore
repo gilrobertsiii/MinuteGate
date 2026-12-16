@@ -3,5 +3,8 @@ dist/
 .env*
 !.env.example
 *.log
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
 
 minutegate-0.1-evidence.json

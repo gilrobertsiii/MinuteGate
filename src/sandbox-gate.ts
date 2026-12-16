@@ -38,7 +38,12 @@ async function readProof(req: IncomingMessage) {
 export function syntheticMockPayments() {
   const transactions = new Map<string,SettledPayment>();
   const adapters = new Map<string,PaymentAdapter>([["mock",{
-    async verify(_quote, proof) { return transactions.get(proof) ?? {status:"pending"}; },
+    async verify(quote, proof) {
+      const result = transactions.get(proof);
+      if (!result) return {status:"pending"};
+      if (result.quoteId !== quote.id || result.billerId !== quote.billerId) return {status:"failed"};
+      return result;
+    },
   }]]);
   return {
     adapters,

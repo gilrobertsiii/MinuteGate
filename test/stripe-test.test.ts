@@ -41,3 +41,21 @@ test("unpaid session never results in settlement", async () => {
     assert.deepEqual(await a.verify(quote,session.id),{status:status==="open"?"pending":"failed"});
   }
 });
+test("refunded charge never results in settlement", async () => {
+  const a = new StripeTestAdapter("sk_test_fixture", async()=> Response.json({
+    ...session, payment_intent:{latest_charge:{...session.payment_intent.latest_charge, refunded:true}},
+  }));
+  assert.deepEqual(await a.verify(quote,session.id),{status:"failed"});
+});
+test("partially refunded charge never results in settlement", async () => {
+  const a = new StripeTestAdapter("sk_test_fixture", async()=> Response.json({
+    ...session, payment_intent:{latest_charge:{...session.payment_intent.latest_charge, amount_refunded:1}},
+  }));
+  assert.deepEqual(await a.verify(quote,session.id),{status:"failed"});
+});
+test("disputed charge never results in settlement", async () => {
+  const a = new StripeTestAdapter("sk_test_fixture", async()=> Response.json({
+    ...session, payment_intent:{latest_charge:{...session.payment_intent.latest_charge, disputed:true}},
+  }));
+  assert.deepEqual(await a.verify(quote,session.id),{status:"failed"});
+});

@@ -11,14 +11,20 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "npm run build && node --test dist/test/mock-flow.test.js dist/test/protocol.test.js dist/test/limits.test.js",
+    "test": "npm run build && node --test --test-concurrency=1 dist/test/*.test.js",
     "quickstart:mock": "npm run build && MINUTEGATE_MOCK=1 node dist/examples/quickstart.js",
     "quickstart:sandbox": "npm run build && node dist/examples/quickstart.js",
     "sandbox:server": "npm run build && node dist/examples/server.js",
-    "sandbox:client": "npm run build --silent && node dist/examples/client.js"
+    "sandbox:client": "npm run build --silent && node dist/examples/client.js",
+    "verify:0.1": "node scripts/verify-0.1.mjs",
+    "sandbox:stripe": "npm run build && node dist/examples/stripe-realbox.js"
   },
   "devDependencies": {
+    "@types/better-sqlite3": "^9.6.0",
     "@types/node": "^20.17.0",
     "typescript": "~5.6.3"
+  },
+  "dependencies": {
+    "better-sqlite3": "^12.11.1"
   }
 }

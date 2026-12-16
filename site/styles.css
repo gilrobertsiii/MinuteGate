@@ -468,24 +468,6 @@ figure > .site-img {
   aspect-ratio: 1 / 1;
 }
 
-.hero-mobile {
-  display: block;
-}
-
-.hero-desktop {
-  display: none;
-}
-
-@media (min-width: 768px) {
-  .hero-mobile {
-    display: none;
-  }
-
-  .hero-desktop {
-    display: block;
-  }
-}
-
 .img-caption {
   margin: 0.5rem 0 0;
   font-size: 0.75rem;

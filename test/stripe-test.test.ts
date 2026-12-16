@@ -59,3 +59,40 @@ test("disputed charge never results in settlement", async () => {
   }));
   assert.deepEqual(await a.verify(quote,session.id),{status:"failed"});
 });
+test("first start with less than 31 minutes remaining is rejected", async () => {
+  let posts = 0;
+  const adapter = new StripeTestAdapter("sk_test_fixture", async ()=>{posts++; return Response.json(session);});
+  await assert.rejects(adapter.start({...quote,expiresAt:now+1_800_000},now));
+  assert.equal(posts,0);
+});
+test("retry of the same idempotency key recovers a lost checkout session", async () => {
+  const created = new Map<string, typeof session>();
+  let loseResponse = true;
+  const adapter = new StripeTestAdapter("sk_test_fixture", async (_url, options)=>{
+    if(options?.method==="POST"){
+      const key = new Headers(options.headers).get("Idempotency-Key")!;
+      const existing = created.get(key);
+      if(!existing) created.set(key, session);
+      if(loseResponse){ loseResponse = false; throw new Error("lost Stripe response"); }
+      return Response.json(created.get(key)!);
+    }
+    return Response.json(session);
+  });
+  await assert.rejects(adapter.start(quote,now));
+  assert.equal(created.size,1);
+  const retry = await adapter.start(quote, now+1_800_000);
+  assert.equal(retry.id, session.id);
+  assert.equal(created.size,1);
+});
+test("a different quote or biller still needs 31 minutes on first start", async () => {
+  let posts = 0;
+  const adapter = new StripeTestAdapter("sk_test_fixture", async (_url, options)=>{
+    if(options?.method==="POST") posts++;
+    return Response.json(session);
+  });
+  await adapter.start(quote,now);
+  assert.equal(posts,1);
+  await assert.rejects(adapter.start({...quote,id:"quote-b",expiresAt:now+1_800_000},now));
+  await assert.rejects(adapter.start({...quote,billerId:"other-biller",expiresAt:now+1_800_000},now));
+  assert.equal(posts,1);
+});

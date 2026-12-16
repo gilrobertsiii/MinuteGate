@@ -19,6 +19,7 @@ const testSessionId = /^cs_test_[A-Za-z0-9_]{1,240}$/;
 const api = "https://api.stripe.com/v1/checkout/sessions";
 
 export class StripeTestAdapter implements PaymentAdapter {
+  private readonly started = new Set<string>();
   constructor(private readonly key: string, private readonly request: typeof fetch = fetch) {
     if (!/^(?:sk|rk)_test_[A-Za-z0-9_]+$/.test(key)) throw new Error("A Stripe sandbox key is required");
   }
@@ -42,7 +43,9 @@ export class StripeTestAdapter implements PaymentAdapter {
     const q = makeQuote(input);
     if (q.payeeId !== "stripe-sandbox" || !q.methods.includes(STRIPE_TEST)) throw new Error("Stripe sandbox is not offered");
     const deadline = Math.floor(q.expiresAt / 1000);
-    if (deadline * 1000 - now < 1_860_000 || deadline * 1000 - now > 86_400_000) {
+    const idempotency = createHash("sha256").update(JSON.stringify([q.billerId, q.id, STRIPE_TEST])).digest("hex");
+    if (!this.started.has(idempotency) &&
+        (deadline * 1000 - now < 1_860_000 || deadline * 1000 - now > 86_400_000)) {
       throw new Error("Not enough time remains to open a Stripe sandbox checkout");
     }
     const body = new URLSearchParams({
@@ -56,7 +59,7 @@ export class StripeTestAdapter implements PaymentAdapter {
       "line_items[0][price_data][unit_amount]": String(q.amountMinor),
       "line_items[0][quantity]": "1",
     });
-    const idempotency = createHash("sha256").update(JSON.stringify([q.billerId, q.id, STRIPE_TEST])).digest("hex");
+    this.started.add(idempotency);
     const s = await this.session(api, { method:"POST", body, headers: { "Idempotency-Key": idempotency } });
     const checkout = s.url ? new URL(s.url) : undefined;
     if (!this.matches(q,s) || checkout?.origin !== "https://checkout.stripe.com") {

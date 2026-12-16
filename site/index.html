@@ -88,25 +88,24 @@
             </p>
           </div>
           <figure class="hero-media">
-            <img
-              class="site-img ratio-9-16 hero-mobile"
-              src="images/mg-hero-mobile.jpg"
-              width="1008"
-              height="1792"
-              alt="Abstract illustration: a lime-green ribbon passing through three orange gate frames under a minute-tick ring on a dark background."
-              loading="eager"
-              decoding="async"
-            />
-            <img
-              class="site-img ratio-16-9 hero-desktop"
-              src="images/mg-hero-desktop.jpg"
-              width="1792"
-              height="1008"
-              alt="Abstract illustration: a lime-green ribbon passing through three orange gate frames under a minute-tick ring on a dark background."
-              loading="eager"
-              fetchpriority="high"
-              decoding="async"
-            />
+            <picture>
+              <source
+                media="(min-width: 768px)"
+                srcset="images/mg-hero-desktop.jpg"
+                width="1792"
+                height="1008"
+              />
+              <img
+                class="site-img"
+                src="images/mg-hero-mobile.jpg"
+                width="1008"
+                height="1792"
+                alt="Abstract illustration: a lime-green ribbon passing through three orange gate frames under a minute-tick ring on a dark background."
+                loading="eager"
+                fetchpriority="high"
+                decoding="async"
+              />
+            </picture>
             <figcaption class="img-caption">AI concept · Created with Grok</figcaption>
           </figure>
         </div>

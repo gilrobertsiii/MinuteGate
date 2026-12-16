@@ -153,31 +153,39 @@ test("used order ids are forgotten with their reference, and replays stay reject
   assert.equal(r.ok, false);
 });
 
-test("PayPal calls time out, map to paypal_unavailable and release the claim", async () => {
-  let tokenCalls = 0;
-  const hung = createServer((req, res) => {
-    if (req.url === "/v1/oauth2/token") {
-      tokenCalls++;
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ access_token: "t", expires_in: 3600 }));
-      return;
-    }
+test("PayPal calls time out, map to paypal_unavailable and release the claim", async (t) => {
+  // Keep real loopback fetches for the order requests, but make OAuth independent
+  // of runner speed so an authentication timeout cannot satisfy this test.
+  const hung = createServer(() => {
     // Never answer order lookups.
   });
   const base = await listen(hung);
   try {
+    const realFetch = globalThis.fetch;
+    let tokenCalls = 0;
+    let orderCalls = 0;
+    t.mock.method(globalThis, "fetch", (input: string | URL | Request, init?: RequestInit) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (url === `${base}/v1/oauth2/token`) {
+        tokenCalls++;
+        return Promise.resolve(Response.json({ access_token: "t", expires_in: 3600 }));
+      }
+      assert.equal(url, `${base}/v2/checkout/orders/ORDER1`);
+      orderCalls++;
+      return realFetch(input, init);
+    });
     const paypal = new PayPalSandboxClient({ clientId: "x", clientSecret: "y", baseUrl: base, timeoutMs: 100 });
     await assert.rejects(
       () => paypal.getOrder("ORDER1"),
       (err: unknown) => err instanceof PayPalError && err.status === 0 && /timed out/.test(err.message),
     );
+    assert.equal(orderCalls, 1, "the first timeout came from an order lookup");
     const gate = new MinuteGate({ paypal });
     const req = gate.paymentRequired();
-    const started = Date.now();
     const r = await gate.check(formatProof({ reference: req.reference, orderId: "ORDER1" }));
     assert.deepEqual(r, { ok: false, code: "paypal_unavailable" });
-    assert.ok(Date.now() - started < 2000);
     assert.equal(gate.stats().pending, 0);
+    assert.equal(orderCalls, 2, "the gate attempted a fresh order lookup");
     assert.equal(tokenCalls, 1);
   } finally {
     await close(hung);

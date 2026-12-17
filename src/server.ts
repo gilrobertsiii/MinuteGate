@@ -4,7 +4,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { randomBytes } from "node:crypto";
 import {
-  ORDER_LEVEL_CODES,
+  REFERENCE_REUSE_CODES,
   PROOF_HEADER,
   RECEIPT_HEADER,
   SPEC_VERSION,
@@ -327,16 +327,16 @@ export class MinuteGate {
 
   /**
    * The 402 body for a rejected retry whose proof named `reference` (undefined
-   * when the proof did not parse). When `error` is an order-level code
-   * (`order_not_found`, `not_captured`, `amount_mismatch`, `currency_mismatch`,
-   * `paypal_unavailable`, or no code) and the reference is still usable (issued
-   * by this gate, not used, before its expiry, with order checks left and no
-   * other check in flight), the body repeats that reference with its original
-   * terms so the client can pay or retry against it. Otherwise it issues a new
-   * reference, as `paymentRequired(error)` does.
+   * when the proof did not parse). When `error` is in REFERENCE_REUSE_CODES
+   * (`order_not_found`, `not_captured`, `paypal_unavailable`, or no code) and
+   * the reference is still usable (issued by this gate, not used, before its
+   * expiry, with order checks left and no other check in flight), the body
+   * repeats that reference with its original terms so the client can pay or
+   * retry against it. Otherwise, `amount_mismatch` and `currency_mismatch`
+   * included, it issues a new reference, as `paymentRequired(error)` does.
    */
   paymentRequiredFor(reference: string | undefined, error?: RejectionCode): PaymentRequired {
-    if (reference !== undefined && (error === undefined || ORDER_LEVEL_CODES.includes(error))) {
+    if (reference !== undefined && (error === undefined || REFERENCE_REUSE_CODES.includes(error))) {
       const issued = this.issued.get(reference);
       if (issued && this.isUsable(reference, issued)) return this.body(reference, issued, error);
     }
@@ -532,7 +532,7 @@ export function createGateServer(gate: MinuteGate, opts: GateServerOptions = {})
       const proof = Array.isArray(header) ? header[0] : header;
       const result = await gate.check(proof, client);
       if (!result.ok) {
-        // Same reference again after an order-level failure while it is usable;
+        // Same reference again after a reusable failure while it is usable;
         // otherwise a new one (SPEC.md section 4).
         send(res, 402, gate.paymentRequiredFor(parseProof(proof)?.reference, result.code));
         return;

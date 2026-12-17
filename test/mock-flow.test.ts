@@ -121,8 +121,12 @@ test("rejects a captured order whose amount does not match", async () => {
   const r = await retryWithProof(url, req.reference, orderId);
   assert.equal(r.status, 402);
   assert.equal((r.body as PaymentRequired).error, "amount_mismatch");
-  // An order-level rejection offers the same reference and terms again.
-  assert.deepEqual({ ...(r.body as PaymentRequired), error: undefined }, { ...req, error: undefined });
+  // A mismatch needs a new order, so the client gets a new reference (and with it
+  // a new create-order request id); amount and currency terms are unchanged.
+  const body = r.body as PaymentRequired;
+  assert.notEqual(body.reference, req.reference);
+  assert.equal(body.amount, req.amount);
+  assert.equal(body.currency, req.currency);
 });
 
 test("rejects a captured order whose currency does not match", async () => {

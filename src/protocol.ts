@@ -35,8 +35,8 @@ export interface PaymentRequired {
   /** Name of the header the client retries with. */
   proofHeader: string;
   /**
-   * Set when a retry was rejected; see SPEC.md for the codes. After an
-   * order-level rejection the 402 repeats the proof's reference and its
+   * Set when a retry was rejected; see SPEC.md for the codes. After a code in
+   * REFERENCE_REUSE_CODES the 402 repeats the proof's reference and its
    * original terms while that reference is still usable (SPEC.md section 4).
    */
   error?: RejectionCode;
@@ -63,15 +63,15 @@ export type RejectionCode =
   | "paypal_unavailable";
 
 /**
- * Codes about the order rather than the reference. After one of these the
- * reference named in the proof is offered again while it is still usable;
- * after any other code a new reference is issued.
+ * Codes after which the reference named in the proof is offered again while it
+ * is still usable; after any other code a new reference is issued.
+ * `amount_mismatch` and `currency_mismatch` are not here: the client keys its
+ * PayPal create-order request id on the reference, so a corrected order needs
+ * a new reference or PayPal would hand back the wrong order again.
  */
-export const ORDER_LEVEL_CODES: readonly RejectionCode[] = [
+export const REFERENCE_REUSE_CODES: readonly RejectionCode[] = [
   "order_not_found",
   "not_captured",
-  "amount_mismatch",
-  "currency_mismatch",
   "paypal_unavailable",
 ];
 

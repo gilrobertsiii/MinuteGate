@@ -89,14 +89,15 @@ test("an order-level failure offers the same reference with its original terms w
   assert.equal((await gate.check(formatProof({ reference: ref, orderId: "ORD1" }))).ok, true);
 });
 
-test("every order-level code reuses a usable reference; reference-level codes never do", () => {
+test("reusable codes repeat a usable reference; mismatches and reference-level codes never do", () => {
   const gate = gateWith(stubPayPal(notFound).paypal);
   const ref = gate.paymentRequired().reference;
-  for (const code of ["order_not_found", "not_captured", "amount_mismatch", "currency_mismatch", "paypal_unavailable"] as const) {
+  for (const code of ["order_not_found", "not_captured", "paypal_unavailable"] as const) {
     assert.equal(gate.paymentRequiredFor(ref, code).reference, ref, code);
   }
   assert.equal(gate.paymentRequiredFor(ref).reference, ref, "no code");
-  for (const code of ["malformed_proof", "unknown_reference", "reference_expired", "reference_used"] as const) {
+  // A corrected order needs a new create-order request id, so a mismatch mints.
+  for (const code of ["amount_mismatch", "currency_mismatch", "malformed_proof", "unknown_reference", "reference_expired", "reference_used"] as const) {
     const body = gate.paymentRequiredFor(ref, code);
     assert.notEqual(body.reference, ref, code);
     assert.equal(body.error, code);

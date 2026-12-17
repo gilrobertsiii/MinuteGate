@@ -116,14 +116,17 @@ Rejection codes:
 A rejected retry gets a `402` body with an `error` code from the table. Which reference it
 carries:
 
-- After an order-level code, the body repeats the reference the proof named, with its
+- After `order_not_found`, `not_captured` or `paypal_unavailable`, the body repeats the
+  reference the proof named, with its
   original `amount`, `currency`, `rate`, `expiresAt`, `methods` and `proofHeader`, when that
   reference is still usable: issued by this server, not used, strictly before its
   `expiresAt`, with order checks left under `maxLookupsPerReference`, and with no other check
   in flight. The client can pay, capture or retry against it. `paypal_unavailable` does not
   use up a check, so the reference stays usable across a PayPal outage.
-- Otherwise (any reference-level code, or a reference that is no longer usable, including one
-  whose last order check was just spent), the body carries a newly issued reference.
+- Otherwise the body carries a newly issued reference. That covers any reference-level code,
+  `amount_mismatch` and `currency_mismatch` (the client's create-order request id is keyed on
+  the reference, so a corrected order needs a new one), and a reference that is no longer
+  usable, including one whose last order check was just spent.
 
 ## 5. Scope of 0.1
 

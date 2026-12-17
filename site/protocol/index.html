@@ -199,12 +199,13 @@
           </p>
           <p>
             A rejected retry gets a <code>402</code> body with an <code>error</code> code from the
-            list above. After an order-level code (<code>order_not_found</code>,
-            <code>not_captured</code>, <code>currency_mismatch</code>,
-            <code>amount_mismatch</code>, <code>paypal_unavailable</code>) the body repeats the
-            reference the client sent, with its original terms, while that reference is still
-            usable: not used, before its expiry, with order checks left and no other check in
-            flight. Otherwise the body carries a newly issued reference.
+            list above. After <code>order_not_found</code>, <code>not_captured</code> or
+            <code>paypal_unavailable</code> the body repeats the reference the client sent, with
+            its original terms, while that reference is still usable: not used, before its
+            expiry, with order checks left and no other check in flight. Otherwise, including
+            after <code>currency_mismatch</code> and <code>amount_mismatch</code>, the body
+            carries a newly issued reference, so a corrected order gets a fresh create-order
+            request id.
           </p>
 
           <h2>Proof header grammar (as implemented)</h2>

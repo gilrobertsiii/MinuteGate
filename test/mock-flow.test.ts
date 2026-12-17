@@ -121,6 +121,8 @@ test("rejects a captured order whose amount does not match", async () => {
   const r = await retryWithProof(url, req.reference, orderId);
   assert.equal(r.status, 402);
   assert.equal((r.body as PaymentRequired).error, "amount_mismatch");
+  // An order-level rejection offers the same reference and terms again.
+  assert.deepEqual({ ...(r.body as PaymentRequired), error: undefined }, { ...req, error: undefined });
 });
 
 test("rejects a captured order whose currency does not match", async () => {
@@ -130,14 +132,14 @@ test("rejects a captured order whose currency does not match", async () => {
   assert.equal((r.body as PaymentRequired).error, "currency_mismatch");
 });
 
-test("rejects a captured order carrying a different reference", async () => {
+test("rejects a captured order carrying a different reference, with the same code as a missing order", async () => {
   const reqA = await fresh402();
   const reqB = await fresh402();
   // Order is tagged with reference B but presented as proof for reference A.
   const orderId = await captured({ amount: reqA.amount, currency: reqA.currency, reference: reqB.reference });
   const r = await retryWithProof(url, reqA.reference, orderId);
   assert.equal(r.status, 402);
-  assert.equal((r.body as PaymentRequired).error, "reference_mismatch");
+  assert.equal((r.body as PaymentRequired).error, "order_not_found");
 });
 
 test("an order already used for one reference cannot unlock another", async () => {
@@ -148,7 +150,7 @@ test("an order already used for one reference cannot unlock another", async () =
   assert.equal(ok.status, 200);
   const reqB = await fresh402();
   const r = await retryWithProof(url, reqB.reference, pending.order.id);
-  assert.equal((r.body as PaymentRequired).error, "order_reused");
+  assert.equal((r.body as PaymentRequired).error, "order_not_found");
 });
 
 test("rejects an order with buyer approval but no capture", async () => {
@@ -261,12 +263,12 @@ test("a third party presenting someone else's order id cannot block the owner", 
       assert.equal(duplicate.status, 402, `attackerFirst=${attackerFirst}: duplicate proof got ${duplicate.status}`);
       assert.equal((duplicate.body as PaymentRequired).error, "reference_used");
 
-      assert.notEqual((v.body as PaymentRequired).error, "order_reused", `attackerFirst=${attackerFirst}`);
+      assert.notEqual((v.body as PaymentRequired).error, "order_not_found", `attackerFirst=${attackerFirst}`);
       assert.equal(v.status, 200, `attackerFirst=${attackerFirst}: victim got ${JSON.stringify(v.body)}`);
       assert.match(v.receipt ?? "", /^CAP-/);
 
       assert.equal(a.status, 402);
-      assert.equal((a.body as PaymentRequired).error, "reference_mismatch", `attackerFirst=${attackerFirst}`);
+      assert.equal((a.body as PaymentRequired).error, "order_not_found", `attackerFirst=${attackerFirst}`);
     } finally {
       gate.resolve();
       controlled.hold = null;
@@ -274,7 +276,7 @@ test("a third party presenting someone else's order id cannot block the owner", 
 
     // The order has now unlocked the victim's reference and cannot unlock anything else.
     const again = await retryWithProof(controlledUrl, attacker.reference, orderId);
-    assert.equal((again.body as PaymentRequired).error, "order_reused");
+    assert.equal((again.body as PaymentRequired).error, "order_not_found");
   }
 });
 

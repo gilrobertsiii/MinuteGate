@@ -76,7 +76,7 @@ test("a flood of 402s (including failed retries) stays under maxReferences", asy
   });
   for (let i = 0; i < 1000; i++) {
     const req = gate.paymentRequired();
-    // A failed check mints a fresh reference on the 402 (SPEC section 1); that must stay bounded too.
+    // A failed check whose reference cannot be offered again mints a new one on the 402 (SPEC section 4); that must stay bounded too.
     const r = await gate.check(formatProof({ reference: req.reference, orderId: `X${i}` }));
     assert.equal(r.ok, false);
     gate.paymentRequired(r.ok ? undefined : r.code);
@@ -134,9 +134,10 @@ test("used order ids are forgotten with their reference, and replays stay reject
   assert.equal(gate.stats().usedOrders, 1);
 
   const other = gate.paymentRequired().reference;
+  // Same code as an order PayPal does not have (S-MG-8).
   assert.deepEqual(await gate.check(formatProof({ reference: other, orderId: "ORDERA" })), {
     ok: false,
-    code: "order_reused",
+    code: "order_not_found",
   });
 
   clock += 121_000;

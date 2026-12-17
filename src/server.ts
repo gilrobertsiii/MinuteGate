@@ -4,6 +4,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { randomBytes } from "node:crypto";
 import {
+  ORDER_LEVEL_CODES,
   PROOF_HEADER,
   RECEIPT_HEADER,
   SPEC_VERSION,
@@ -36,16 +37,24 @@ export interface GateOptions {
   /** Minimum time between background sweeps of expired entries, in ms. Default 30000. */
   sweepIntervalMs?: number;
   /**
-   * Most PayPal order lookups made for one reference. Once a reference has
-   * used them all, further proofs for it are refused with `reference_used`
-   * without calling PayPal. Lookups that end in `paypal_unavailable` do not
-   * count, so a PayPal outage cannot strand a payer's reference. Default 3.
+   * Most order checks made for one reference: PayPal order lookups, plus
+   * proofs answered `order_not_found` from the gate's own records (a cached
+   * not-found order, or an order already used) without calling PayPal, so the
+   * budget runs down the same way whether or not an order exists. Once a
+   * reference has used them all, further proofs for it are refused with
+   * `reference_used` and a failed check issues a new reference. Lookups that
+   * end in `paypal_unavailable` do not count, so a PayPal outage cannot strand
+   * a payer's reference. Default 3.
    */
   maxLookupsPerReference?: number;
   /**
-   * How long an order id that PayPal reported as not found (HTTP 404/400) is
-   * remembered, in seconds. A repeat proof naming it inside that time is refused
-   * with `order_not_found` without calling PayPal. 0 disables. Default 30.
+   * How long an order id that cannot unlock is remembered, in seconds: one
+   * PayPal reported as not found (HTTP 404/400), or one PayPal returned tagged
+   * with a different reference than the proof named. A repeat proof naming it
+   * inside that time is refused with `order_not_found` without calling PayPal,
+   * except a proof for the reference the order is tagged with, which is always
+   * looked up so a third party cannot block the order's owner. 0 disables.
+   * Default 30.
    */
   notFoundTtlSeconds?: number;
   /** Most order ids held in the not-found cache; the oldest is dropped first. Default 10000. */
@@ -80,7 +89,7 @@ export interface GateStats {
   references: number;
   usedOrders: number;
   pending: number;
-  /** Order ids in the not-found cache. */
+  /** Order ids in the not-found cache (not found at PayPal, or tagged with another reference). */
   notFoundOrders: number;
   /** Clients tracked by the per-client failure limit. */
   clients: number;
@@ -92,10 +101,21 @@ interface Issued {
   rate: Rate;
   expiresAt: number;
   used: boolean;
-  /** PayPal lookups made for this reference (paypal_unavailable is not counted). */
+  /** Order checks made for this reference (paypal_unavailable is not counted). */
   lookups: number;
   /** Time of the latest check that reached the PayPal lookup stage. */
   checkedAt?: number;
+}
+
+interface NotFoundEntry {
+  /** Time (ms) until which the entry answers `order_not_found`. */
+  until: number;
+  /**
+   * The reference PayPal reported the order tagged with, when it exists but
+   * was presented for another reference. A proof for this reference bypasses
+   * the entry. Undefined for orders PayPal did not return.
+   */
+  owner?: string;
 }
 
 interface ClientWindow {
@@ -112,7 +132,8 @@ export class MinuteGate {
   private readonly issued = new Map<string, Issued>();
   // order id -> time (ms) after which it may be forgotten. An order id only ever
   // unlocks the reference in its custom_id, so once that reference is gone the
-  // order is rejected anyway (unknown_reference / reference_mismatch).
+  // order is rejected anyway (unknown_reference, or order_not_found for any
+  // other reference).
   private readonly usedOrders = new Map<string, number>();
   // References whose check is in flight. Claimed synchronously before the first await so
   // concurrent requests with the same proof cannot both pass. Together with the
@@ -130,8 +151,10 @@ export class MinuteGate {
   private readonly maxLookups: number;
   private readonly notFoundTtlMs: number;
   private readonly maxNotFound: number;
-  // order id -> time (ms) until which PayPal's "not found" answer is reused.
-  private readonly notFound = new Map<string, number>();
+  // order id -> cached "cannot unlock" answer (PayPal 404/400, or tagged with
+  // another reference). Both are cached so that a repeat proof is answered the
+  // same way, with the same timing and budget, whether or not the order exists.
+  private readonly notFound = new Map<string, NotFoundEntry>();
   private readonly clientLimit: Required<ClientFailureLimit> | null;
   // client key -> failures in the current fixed window.
   private readonly clients = new Map<string, ClientWindow>();
@@ -226,7 +249,7 @@ export class MinuteGate {
     if (entry.failures === 0 && this.clients.get(client) === entry) this.clients.delete(client);
   }
 
-  private rememberNotFound(orderId: string): void {
+  private rememberNotFound(orderId: string, owner?: string): void {
     if (this.notFoundTtlMs <= 0) return;
     this.notFound.delete(orderId);
     while (this.notFound.size >= this.maxNotFound) {
@@ -234,7 +257,7 @@ export class MinuteGate {
       if (oldest.done) break;
       this.notFound.delete(oldest.value);
     }
-    this.notFound.set(orderId, this.now() + this.notFoundTtlMs);
+    this.notFound.set(orderId, { until: this.now() + this.notFoundTtlMs, owner });
   }
 
   /**
@@ -250,8 +273,8 @@ export class MinuteGate {
     for (const [orderId, forgetAt] of this.usedOrders) {
       if (now > forgetAt) this.usedOrders.delete(orderId);
     }
-    for (const [orderId, until] of this.notFound) {
-      if (now >= until) this.notFound.delete(orderId);
+    for (const [orderId, entry] of this.notFound) {
+      if (now >= entry.until) this.notFound.delete(orderId);
     }
     for (const [client, entry] of this.clients) {
       if (now >= entry.resetAt) this.clients.delete(client);
@@ -297,14 +320,46 @@ export class MinuteGate {
     const amount = totalFor(this.rate.price, this.rate.quantity);
     this.makeRoom();
     const expiresAt = this.now() + this.ttlMs;
-    this.issued.set(reference, { amount, currency: this.currency, rate: this.rate, expiresAt, used: false, lookups: 0 });
+    const issued: Issued = { amount, currency: this.currency, rate: this.rate, expiresAt, used: false, lookups: 0 };
+    this.issued.set(reference, issued);
+    return this.body(reference, issued, error);
+  }
+
+  /**
+   * The 402 body for a rejected retry whose proof named `reference` (undefined
+   * when the proof did not parse). When `error` is an order-level code
+   * (`order_not_found`, `not_captured`, `amount_mismatch`, `currency_mismatch`,
+   * `paypal_unavailable`, or no code) and the reference is still usable (issued
+   * by this gate, not used, before its expiry, with order checks left and no
+   * other check in flight), the body repeats that reference with its original
+   * terms so the client can pay or retry against it. Otherwise it issues a new
+   * reference, as `paymentRequired(error)` does.
+   */
+  paymentRequiredFor(reference: string | undefined, error?: RejectionCode): PaymentRequired {
+    if (reference !== undefined && (error === undefined || ORDER_LEVEL_CODES.includes(error))) {
+      const issued = this.issued.get(reference);
+      if (issued && this.isUsable(reference, issued)) return this.body(reference, issued, error);
+    }
+    return this.paymentRequired(error);
+  }
+
+  private isUsable(reference: string, issued: Issued): boolean {
+    return (
+      !issued.used &&
+      this.now() < issued.expiresAt &&
+      issued.lookups < this.maxLookups &&
+      !this.pendingRefs.has(reference)
+    );
+  }
+
+  private body(reference: string, issued: Issued, error?: RejectionCode): PaymentRequired {
     return {
       minutegate: SPEC_VERSION,
-      amount,
-      currency: this.currency,
-      rate: this.rate,
+      amount: issued.amount,
+      currency: issued.currency,
+      rate: issued.rate,
       reference,
-      expiresAt: new Date(expiresAt).toISOString(),
+      expiresAt: new Date(issued.expiresAt).toISOString(),
       methods: ["paypal-sandbox"],
       proofHeader: PROOF_HEADER,
       ...(error ? { error } : {}),
@@ -344,19 +399,26 @@ export class MinuteGate {
     if (issued.used) return { ok: false, code: "reference_used" };
     const now = this.now();
     if (now > issued.expiresAt) return { ok: false, code: "reference_expired" };
-    if (this.usedOrders.has(proof.orderId)) return { ok: false, code: "order_reused" };
     if (this.pendingRefs.has(proof.reference)) return { ok: false, code: "reference_used" };
-    const notFoundUntil = this.notFound.get(proof.orderId);
-    if (notFoundUntil !== undefined) {
-      if (now < notFoundUntil) return { ok: false, code: "order_not_found" };
-      this.notFound.delete(proof.orderId);
-    }
-    // The reference has spent its PayPal lookups: it can no longer be used.
+    // The reference has spent its order checks: it can no longer be used.
     if (issued.lookups >= this.maxLookups) return { ok: false, code: "reference_used" };
 
-    this.pendingRefs.add(proof.reference);
+    // From here on the check is about the order, and it counts against the
+    // reference whether it is answered from the gate's records or by PayPal, so
+    // neither the code nor the remaining budget shows whether the order exists.
     issued.lookups++;
     issued.checkedAt = now;
+    // An order that already unlocked a reference can only be presented again
+    // with a different reference (its own is used), which PayPal's custom_id
+    // check would refuse anyway.
+    if (this.usedOrders.has(proof.orderId)) return { ok: false, code: "order_not_found" };
+    const cached = this.notFound.get(proof.orderId);
+    if (cached !== undefined) {
+      if (now >= cached.until) this.notFound.delete(proof.orderId);
+      else if (cached.owner !== proof.reference) return { ok: false, code: "order_not_found" };
+    }
+
+    this.pendingRefs.add(proof.reference);
     try {
       const result = await this.verifyOrder(proof, issued);
       if (result.ok) {
@@ -388,9 +450,19 @@ export class MinuteGate {
     }
 
     if (order.id !== proof.orderId) return { ok: false, code: "order_not_found" };
+    // An order that is not tagged with this reference gets the same code (and is
+    // cached the same way) as one PayPal does not have, so a client cannot learn
+    // whether someone else's order id exists. The cache entry remembers the
+    // order's own reference so a proof from its owner is still looked up.
     const unit = order.purchase_units?.[0];
-    if (!unit || order.purchase_units.length !== 1) return { ok: false, code: "reference_mismatch" };
-    if (unit.custom_id !== proof.reference) return { ok: false, code: "reference_mismatch" };
+    if (!unit || order.purchase_units.length !== 1) {
+      this.rememberNotFound(proof.orderId);
+      return { ok: false, code: "order_not_found" };
+    }
+    if (unit.custom_id !== proof.reference) {
+      this.rememberNotFound(proof.orderId, typeof unit.custom_id === "string" ? unit.custom_id : undefined);
+      return { ok: false, code: "order_not_found" };
+    }
 
     const capture = unit.payments?.captures?.find((c) => c.status === "COMPLETED");
     if (order.status !== "COMPLETED" || !capture) return { ok: false, code: "not_captured" };
@@ -457,9 +529,12 @@ export function createGateServer(gate: MinuteGate, opts: GateServerOptions = {})
         send(res, 429, { error: "too_many_requests" }, { "retry-after": String(retryAfter) });
         return;
       }
-      const result = await gate.check(Array.isArray(header) ? header[0] : header, client);
+      const proof = Array.isArray(header) ? header[0] : header;
+      const result = await gate.check(proof, client);
       if (!result.ok) {
-        send(res, 402, gate.paymentRequired(result.code));
+        // Same reference again after an order-level failure while it is usable;
+        // otherwise a new one (SPEC.md section 4).
+        send(res, 402, gate.paymentRequiredFor(parseProof(proof)?.reference, result.code));
         return;
       }
       send(

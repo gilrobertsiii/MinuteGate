@@ -81,10 +81,11 @@ test("maxLookupsPerReference is configurable, and a payer inside the cap still u
   capturedYet = true;
   assert.equal((await gate.check(formatProof({ reference: ref, orderId: "ORD1" }))).ok, true);
 
-  const ref2 = gate.paymentRequired().reference;
+  ref = gate.paymentRequired().reference;
+  const ref2 = ref;
   capturedYet = false;
-  await gate.check(formatProof({ reference: ref2, orderId: "ORD2" }));
-  await gate.check(formatProof({ reference: ref2, orderId: "ORD2" }));
+  assert.deepEqual(await gate.check(formatProof({ reference: ref2, orderId: "ORD2" })), { ok: false, code: "not_captured" });
+  assert.deepEqual(await gate.check(formatProof({ reference: ref2, orderId: "ORD2" })), { ok: false, code: "not_captured" });
   capturedYet = true;
   assert.deepEqual(await gate.check(formatProof({ reference: ref2, orderId: "ORD2" })), { ok: false, code: "reference_used" });
   assert.equal(stub.calls(), 4);
@@ -110,13 +111,14 @@ test("lookups that end in paypal_unavailable do not use up the reference", async
 test("an order id PayPal reported as not found is refused without a new lookup until the TTL passes", async () => {
   let clock = 1_000_000;
   const stub = stubPayPal(notFound);
-  const gate = gateWith(stub.paypal, { now: () => clock, notFoundTtlSeconds: 30 });
+  const gate = gateWith(stub.paypal, { now: () => clock, notFoundTtlSeconds: 30, maxLookupsPerReference: 10 });
   const a = gate.paymentRequired().reference;
   assert.deepEqual(await gate.check(formatProof({ reference: a, orderId: "GHOST" })), { ok: false, code: "order_not_found" });
   assert.equal(stub.calls(), 1);
   assert.equal(gate.stats().notFoundOrders, 1);
 
-  // Same id, other references: no PayPal call, and the references keep their lookup budget.
+  // Same id, other references: no PayPal call. Each cached answer still counts
+  // as an order check for its reference (see the S-MG-8 tests).
   for (let i = 0; i < 5; i++) {
     const r = gate.paymentRequired().reference;
     assert.deepEqual(await gate.check(formatProof({ reference: r, orderId: "GHOST" })), { ok: false, code: "order_not_found" });

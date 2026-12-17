@@ -163,9 +163,10 @@
             <li>
               Looks up the reference in its own records; rejects unknown
               (<code>unknown_reference</code>), already used (<code>reference_used</code>), or
-              expired (<code>reference_expired</code>) references.
+              expired (<code>reference_expired</code>) references, and a reference with another
+              check in flight or no order checks left (<code>reference_used</code>).
             </li>
-            <li>Rejects an order id that already unlocked a resource (<code>order_reused</code>).</li>
+            <li>Rejects an order id that already unlocked a resource (<code>order_not_found</code>).</li>
             <li>
               Fetches the order from PayPal with its own credentials. An order PayPal does not
               return is rejected (<code>order_not_found</code>); a PayPal outage gives
@@ -173,7 +174,7 @@
             </li>
             <li>
               Requires exactly one purchase unit whose <code>custom_id</code> equals the reference
-              (<code>reference_mismatch</code>).
+              (<code>order_not_found</code>).
             </li>
             <li>
               Requires order status <code>COMPLETED</code> with a capture in status
@@ -190,8 +191,20 @@
             </li>
           </ol>
           <p>
-            A rejected retry gets a new <code>402</code> body with a fresh reference and an
-            <code>error</code> code from the list above.
+            Steps 3, 4 and 5 share one code on purpose: an order PayPal does not have, one tagged
+            with another reference, and one that already unlocked another reference are all
+            answered <code>order_not_found</code>, so the codes do not reveal whether someone
+            else&apos;s order id exists. Earlier servers sent <code>order_reused</code> and
+            <code>reference_mismatch</code> for steps 3 and 5.
+          </p>
+          <p>
+            A rejected retry gets a <code>402</code> body with an <code>error</code> code from the
+            list above. After an order-level code (<code>order_not_found</code>,
+            <code>not_captured</code>, <code>currency_mismatch</code>,
+            <code>amount_mismatch</code>, <code>paypal_unavailable</code>) the body repeats the
+            reference the client sent, with its original terms, while that reference is still
+            usable: not used, before its expiry, with order checks left and no other check in
+            flight. Otherwise the body carries a newly issued reference.
           </p>
 
           <h2>Proof header grammar (as implemented)</h2>

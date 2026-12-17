@@ -7,15 +7,22 @@ import type { AddressInfo } from "node:net";
 import { MinuteGate, createGateServer } from "../src/server.js";
 import { PayPalSandboxClient, configFromEnv } from "../src/paypal.js";
 import { requestResource, startPayment, finishPayment, retryWithProof } from "../src/client.js";
-import { startMockPayPal } from "../src/mock-paypal.js";
+import { startMockPayPal } from "../src/testing.js";
 
 const mock = process.env.MINUTEGATE_MOCK === "1";
 
 async function main(): Promise<void> {
   const mockPayPal = mock ? await startMockPayPal() : null;
-  const paypal = mockPayPal
-    ? new PayPalSandboxClient({ ...mockPayPal.credentials, baseUrl: mockPayPal.baseUrl })
-    : new PayPalSandboxClient(configFromEnv());
+  let paypal: PayPalSandboxClient;
+  try {
+    paypal = mockPayPal
+      ? new PayPalSandboxClient({ ...mockPayPal.credentials, baseUrl: mockPayPal.baseUrl })
+      : new PayPalSandboxClient(configFromEnv());
+  } catch (err) {
+    // For example the mock's http URL under NODE_ENV=production: don't leave the mock listening.
+    await mockPayPal?.close();
+    throw err;
+  }
 
   const gate = new MinuteGate({ paypal });
   const server = createGateServer(gate);

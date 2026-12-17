@@ -6,6 +6,11 @@
   "author": "Gil Roberts",
   "private": true,
   "type": "module",
+  "exports": {
+    ".": "./dist/src/index.js",
+    "./testing": "./dist/src/testing.js",
+    "./package.json": "./package.json"
+  },
   "engines": {
     "node": ">=20"
   },

@@ -101,8 +101,29 @@ Memory is bounded: an expired or used reference (and the order id that used it) 
 remembered for `retainSeconds` after it expires (default: the reference lifetime) so late
 retries still get `reference_expired` or `reference_used`, then it is dropped and reads as
 `unknown_reference`. At most `maxReferences` (default 10000) references are held; past that
-the oldest that are not mid-check are dropped first. Outbound PayPal calls time out after
+the oldest that are not mid-check are dropped first; references that have not yet started a
+payment check are dropped before unexpired ones that have. Outbound PayPal calls time out after
 `timeoutMs` (default 10000 ms) and surface as `paypal_unavailable`.
+
+The example server also limits PayPal lookups:
+
+- `maxLookupsPerReference` (default 3): PayPal lookups allowed for one reference. Past that,
+  proofs for the reference get `reference_used` without a lookup. Lookups that end in
+  `paypal_unavailable` are not counted.
+- `notFoundTtlSeconds` (default 30, `0` disables) and `maxNotFoundEntries` (default 10000): an
+  order id PayPal reported as not found is refused with `order_not_found` without a new lookup
+  for this long.
+- `clientFailureLimit` (default `{ maxFailures: 60, windowSeconds: 60, maxClients: 10000 }`,
+  `false` disables): failed checks allowed per client per fixed window, keyed by the socket's
+  remote address. Failures that end in `paypal_unavailable` are not counted. A client at the
+  limit that sends a proof gets `429 Too Many Requests` with `Retry-After` and
+  `{"error":"too_many_requests"}`; requests without a proof still get a `402`. The
+  `X-Forwarded-For` header is used only when the server is created with
+  `trustForwardedFor: true`, and then only its last entry (the one the trusted proxy added).
+
+The PayPal client refuses a plain-http base URL (such as the in-process mock) when
+`NODE_ENV=production`. The mock is exported from `minutegate/testing`; its exports from the
+main `minutegate` entry are deprecated.
 
 ## Wire examples and parser behavior
 
@@ -110,6 +131,8 @@ All identifiers below are placeholders. Requests to the resource are GET request
 other methods or paths receive JSON `404` with `{"error":"not_found"}`.
 Every response from the example server has `content-type: application/json`.
 Unexpected server exceptions receive `500` with `{"error":"internal_error"}`.
+A client over the per-client failure limit (section 5) that sends a proof receives `429`
+with a `Retry-After` header and `{"error":"too_many_requests"}`.
 
 ### Request the resource
 

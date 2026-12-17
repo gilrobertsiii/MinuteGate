@@ -8,7 +8,8 @@ export interface PayPalConfig {
   clientSecret: string;
   /**
    * Defaults to the PayPal sandbox. The only other accepted value is a
-   * loopback URL (127.0.0.1 / localhost), used by the in-repo mock.
+   * loopback http URL (127.0.0.1 / localhost), used by the in-repo mock; it is
+   * refused when NODE_ENV is "production".
    */
   baseUrl?: string;
   /** Per-request timeout for calls to PayPal, in ms. Default 10000. */
@@ -57,10 +58,16 @@ export class PayPalError extends Error {
   }
 }
 
-function checkBaseUrl(baseUrl: string): string {
+function checkBaseUrl(baseUrl: string, env: NodeJS.ProcessEnv = process.env): string {
   const url = new URL(baseUrl);
   const loopback = url.hostname === "127.0.0.1" || url.hostname === "localhost";
   if (baseUrl.replace(/\/$/, "") === PAYPAL_SANDBOX_BASE) return PAYPAL_SANDBOX_BASE;
+  if (url.protocol === "http:" && env.NODE_ENV === "production") {
+    throw new Error(
+      `MinuteGate refuses a plain-http PayPal base URL (${baseUrl}) when NODE_ENV=production; ` +
+        `the local PayPal mock is for tests and development only. Use ${PAYPAL_SANDBOX_BASE}.`,
+    );
+  }
   if (loopback && url.protocol === "http:") return url.origin;
   throw new Error(
     `MinuteGate only talks to the PayPal sandbox (${PAYPAL_SANDBOX_BASE}) or a local mock; refusing ${baseUrl}`,

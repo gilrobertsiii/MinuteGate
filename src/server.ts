@@ -35,8 +35,41 @@ export interface GateOptions {
   maxReferences?: number;
   /** Minimum time between background sweeps of expired entries, in ms. Default 30000. */
   sweepIntervalMs?: number;
+  /**
+   * Most PayPal order lookups made for one reference. Once a reference has
+   * used them all, further proofs for it are refused with `reference_used`
+   * without calling PayPal. Lookups that end in `paypal_unavailable` do not
+   * count, so a PayPal outage cannot strand a payer's reference. Default 3.
+   */
+  maxLookupsPerReference?: number;
+  /**
+   * How long an order id that PayPal reported as not found (HTTP 404/400) is
+   * remembered, in seconds. A repeat proof naming it inside that time is refused
+   * with `order_not_found` without calling PayPal. 0 disables. Default 30.
+   */
+  notFoundTtlSeconds?: number;
+  /** Most order ids held in the not-found cache; the oldest is dropped first. Default 10000. */
+  maxNotFoundEntries?: number;
+  /**
+   * Per-client limit on failed payment checks, keyed by the client key the
+   * caller passes to `check()` (`createGateServer` passes the client IP). A
+   * client at the limit is refused until its window ends; `createGateServer`
+   * answers it with `429` and `Retry-After`. Failures that end in
+   * `paypal_unavailable` do not count. `false` disables the limit.
+   * Default `{ maxFailures: 60, windowSeconds: 60, maxClients: 10000 }`.
+   */
+  clientFailureLimit?: false | ClientFailureLimit;
   /** Clock override for tests. */
   now?: () => number;
+}
+
+export interface ClientFailureLimit {
+  /** Failed checks allowed per client per window. Default 60. */
+  maxFailures?: number;
+  /** Length of the fixed window, in seconds. Default 60. */
+  windowSeconds?: number;
+  /** Most clients tracked at once; the oldest window is dropped first. Default 10000. */
+  maxClients?: number;
 }
 
 /** Sizes of the gate's in-memory stores, for monitoring and tests. */
@@ -44,6 +77,10 @@ export interface GateStats {
   references: number;
   usedOrders: number;
   pending: number;
+  /** Order ids in the not-found cache. */
+  notFoundOrders: number;
+  /** Clients tracked by the per-client failure limit. */
+  clients: number;
 }
 
 interface Issued {
@@ -52,6 +89,16 @@ interface Issued {
   rate: Rate;
   expiresAt: number;
   used: boolean;
+  /** PayPal lookups made for this reference (paypal_unavailable is not counted). */
+  lookups: number;
+  /** Time of the latest check that reached the PayPal lookup stage. */
+  checkedAt?: number;
+}
+
+interface ClientWindow {
+  failures: number;
+  /** End of the window, in ms. */
+  resetAt: number;
 }
 
 export type CheckResult =
@@ -77,6 +124,14 @@ export class MinuteGate {
   private readonly retainMs: number;
   private readonly maxReferences: number;
   private readonly sweepIntervalMs: number;
+  private readonly maxLookups: number;
+  private readonly notFoundTtlMs: number;
+  private readonly maxNotFound: number;
+  // order id -> time (ms) until which PayPal's "not found" answer is reused.
+  private readonly notFound = new Map<string, number>();
+  private readonly clientLimit: Required<ClientFailureLimit> | null;
+  // client key -> failures in the current fixed window.
+  private readonly clients = new Map<string, ClientWindow>();
   private lastSweep = -Infinity;
 
   constructor(private readonly opts: GateOptions) {
@@ -87,11 +142,79 @@ export class MinuteGate {
     this.maxReferences = Math.max(1, Math.floor(opts.maxReferences ?? 10_000));
     this.sweepIntervalMs = opts.sweepIntervalMs ?? 30_000;
     this.now = opts.now ?? Date.now;
+    this.maxLookups = Math.max(1, Math.floor(opts.maxLookupsPerReference ?? 3));
+    this.notFoundTtlMs = Math.max(0, (opts.notFoundTtlSeconds ?? 30) * 1000);
+    this.maxNotFound = Math.max(1, Math.floor(opts.maxNotFoundEntries ?? 10_000));
+    const limit = opts.clientFailureLimit;
+    this.clientLimit =
+      limit === false
+        ? null
+        : {
+            maxFailures: Math.max(1, Math.floor(limit?.maxFailures ?? 60)),
+            windowSeconds: Math.max(1, limit?.windowSeconds ?? 60),
+            maxClients: Math.max(1, Math.floor(limit?.maxClients ?? 10_000)),
+          };
   }
 
   /** Current sizes of the in-memory stores. */
   stats(): GateStats {
-    return { references: this.issued.size, usedOrders: this.usedOrders.size, pending: this.pendingRefs.size };
+    return {
+      references: this.issued.size,
+      usedOrders: this.usedOrders.size,
+      pending: this.pendingRefs.size,
+      notFoundOrders: this.notFound.size,
+      clients: this.clients.size,
+    };
+  }
+
+  /**
+   * Seconds until `client` may make another payment check, or 0 when it is
+   * under the per-client failure limit (or the limit is disabled). Call it
+   * before `check()`; `createGateServer` does.
+   */
+  clientRetryAfter(client: string): number {
+    if (!this.clientLimit) return 0;
+    const entry = this.clients.get(client);
+    if (!entry) return 0;
+    const now = this.now();
+    if (now >= entry.resetAt) {
+      this.clients.delete(client);
+      return 0;
+    }
+    if (entry.failures < this.clientLimit.maxFailures) return 0;
+    return Math.max(1, Math.ceil((entry.resetAt - now) / 1000));
+  }
+
+  private recordClientFailure(client: string): void {
+    if (!this.clientLimit) return;
+    const now = this.now();
+    let entry = this.clients.get(client);
+    if (entry && now >= entry.resetAt) {
+      this.clients.delete(client);
+      entry = undefined;
+    }
+    if (!entry) {
+      // Map iteration is insertion order, so this drops the oldest window first.
+      while (this.clients.size >= this.clientLimit.maxClients) {
+        const oldest = this.clients.keys().next();
+        if (oldest.done) break;
+        this.clients.delete(oldest.value);
+      }
+      entry = { failures: 0, resetAt: now + this.clientLimit.windowSeconds * 1000 };
+      this.clients.set(client, entry);
+    }
+    entry.failures++;
+  }
+
+  private rememberNotFound(orderId: string): void {
+    if (this.notFoundTtlMs <= 0) return;
+    this.notFound.delete(orderId);
+    while (this.notFound.size >= this.maxNotFound) {
+      const oldest = this.notFound.keys().next();
+      if (oldest.done) break;
+      this.notFound.delete(oldest.value);
+    }
+    this.notFound.set(orderId, this.now() + this.notFoundTtlMs);
   }
 
   /**
@@ -107,21 +230,39 @@ export class MinuteGate {
     for (const [orderId, forgetAt] of this.usedOrders) {
       if (now > forgetAt) this.usedOrders.delete(orderId);
     }
+    for (const [orderId, until] of this.notFound) {
+      if (now >= until) this.notFound.delete(orderId);
+    }
+    for (const [client, entry] of this.clients) {
+      if (now >= entry.resetAt) this.clients.delete(client);
+    }
   }
 
   private maybeSweep(): void {
     if (this.now() - this.lastSweep >= this.sweepIntervalMs) this.sweep();
   }
 
-  /** Makes room for one more reference, keeping the store at most maxReferences. */
+  /**
+   * Makes room for one more reference, keeping the store at most maxReferences.
+   * Oldest first, in two passes: references that have not started a payment
+   * check go first, then (only if still full) unexpired references that have.
+   * References with a check in flight are never dropped.
+   */
   private makeRoom(): void {
     this.maybeSweep();
     if (this.issued.size < this.maxReferences) return;
     this.sweep();
-    // Map iteration is insertion order, so this drops the oldest first.
-    for (const ref of this.issued.keys()) {
+    const now = this.now();
+    const recentlyChecked = (entry: Issued) => entry.checkedAt !== undefined && !entry.used && now <= entry.expiresAt;
+    // Map iteration is insertion order, so each pass drops the oldest first.
+    for (const pass of [false, true]) {
+      for (const [ref, entry] of this.issued) {
+        if (this.issued.size < this.maxReferences) break;
+        if (this.pendingRefs.has(ref)) continue;
+        if (!pass && recentlyChecked(entry)) continue;
+        this.issued.delete(ref);
+      }
       if (this.issued.size < this.maxReferences) break;
-      if (!this.pendingRefs.has(ref)) this.issued.delete(ref);
     }
     while (this.usedOrders.size > this.maxReferences) {
       const oldest = this.usedOrders.keys().next();
@@ -136,7 +277,7 @@ export class MinuteGate {
     const amount = totalFor(this.rate.price, this.rate.quantity);
     this.makeRoom();
     const expiresAt = this.now() + this.ttlMs;
-    this.issued.set(reference, { amount, currency: this.currency, rate: this.rate, expiresAt, used: false });
+    this.issued.set(reference, { amount, currency: this.currency, rate: this.rate, expiresAt, used: false, lookups: 0 });
     return {
       minutegate: SPEC_VERSION,
       amount,
@@ -155,8 +296,18 @@ export class MinuteGate {
    * Checks a proof header. The order id from the client is only a lookup key:
    * the order is fetched from PayPal with the server's own credentials and its
    * capture must match the reference, amount and currency the server issued.
+   *
+   * `client` (for example the client IP) is the key for the per-client failure
+   * limit: a failed check is counted against it. This method does not refuse a
+   * client that is over the limit; call `clientRetryAfter(client)` first.
    */
-  async check(headerValue: string | undefined): Promise<CheckResult> {
+  async check(headerValue: string | undefined, client?: string): Promise<CheckResult> {
+    const result = await this.checkProof(headerValue);
+    if (!result.ok && client !== undefined && result.code !== "paypal_unavailable") this.recordClientFailure(client);
+    return result;
+  }
+
+  private async checkProof(headerValue: string | undefined): Promise<CheckResult> {
     this.maybeSweep();
     const proof = parseProof(headerValue);
     if (!proof) return { ok: false, code: "malformed_proof" };
@@ -164,16 +315,29 @@ export class MinuteGate {
     const issued = this.issued.get(proof.reference);
     if (!issued) return { ok: false, code: "unknown_reference" };
     if (issued.used) return { ok: false, code: "reference_used" };
-    if (this.now() > issued.expiresAt) return { ok: false, code: "reference_expired" };
+    const now = this.now();
+    if (now > issued.expiresAt) return { ok: false, code: "reference_expired" };
     if (this.usedOrders.has(proof.orderId)) return { ok: false, code: "order_reused" };
     if (this.pendingRefs.has(proof.reference)) return { ok: false, code: "reference_used" };
+    const notFoundUntil = this.notFound.get(proof.orderId);
+    if (notFoundUntil !== undefined) {
+      if (now < notFoundUntil) return { ok: false, code: "order_not_found" };
+      this.notFound.delete(proof.orderId);
+    }
+    // The reference has spent its PayPal lookups: it can no longer be used.
+    if (issued.lookups >= this.maxLookups) return { ok: false, code: "reference_used" };
 
     this.pendingRefs.add(proof.reference);
+    issued.lookups++;
+    issued.checkedAt = now;
     try {
       const result = await this.verifyOrder(proof, issued);
       if (result.ok) {
         issued.used = true;
         this.usedOrders.set(proof.orderId, issued.expiresAt + this.retainMs);
+      } else if (result.code === "paypal_unavailable") {
+        // Not the client's doing: give the lookup back.
+        issued.lookups--;
       }
       return result;
     } finally {
@@ -190,6 +354,7 @@ export class MinuteGate {
       order = await this.opts.paypal.getOrder(proof.orderId);
     } catch (err) {
       if (err instanceof PayPalError && (err.status === 404 || err.status === 400)) {
+        this.rememberNotFound(proof.orderId);
         return { ok: false, code: "order_not_found" };
       }
       return { ok: false, code: "paypal_unavailable" };
@@ -219,8 +384,34 @@ function send(res: ServerResponse, status: number, body: unknown, headers: Recor
   res.end(JSON.stringify(body, null, 2));
 }
 
-/** Small HTTP server exposing one gated resource at GET /resource. */
-export function createGateServer(gate: MinuteGate): Server {
+export interface GateServerOptions {
+  /**
+   * Key the per-client failure limit on the last address in `X-Forwarded-For`
+   * (the one added by the single trusted proxy in front of this server) instead
+   * of the socket address. Only enable this behind a proxy that sets the
+   * header; otherwise clients can pick their own key. Default false.
+   */
+  trustForwardedFor?: boolean;
+}
+
+/** The key the per-client failure limit uses for a request. */
+export function clientKey(req: IncomingMessage, opts: GateServerOptions = {}): string {
+  if (opts.trustForwardedFor) {
+    const raw = req.headers["x-forwarded-for"];
+    const value = Array.isArray(raw) ? raw.join(",") : raw;
+    const last = value?.split(",").map((s) => s.trim()).filter(Boolean).pop();
+    if (last) return last;
+  }
+  return req.socket.remoteAddress ?? "unknown";
+}
+
+/**
+ * Small HTTP server exposing one gated resource at GET /resource. A client
+ * over the gate's per-client failure limit gets `429` with `Retry-After` and
+ * `{"error":"too_many_requests"}` when it sends a proof; requests without a
+ * proof still get a 402.
+ */
+export function createGateServer(gate: MinuteGate, opts: GateServerOptions = {}): Server {
   return createServer(async (req: IncomingMessage, res: ServerResponse) => {
     try {
       const url = new URL(req.url ?? "/", "http://localhost");
@@ -233,7 +424,13 @@ export function createGateServer(gate: MinuteGate): Server {
         send(res, 402, gate.paymentRequired());
         return;
       }
-      const result = await gate.check(Array.isArray(header) ? header[0] : header);
+      const client = clientKey(req, opts);
+      const retryAfter = gate.clientRetryAfter(client);
+      if (retryAfter > 0) {
+        send(res, 429, { error: "too_many_requests" }, { "retry-after": String(retryAfter) });
+        return;
+      }
+      const result = await gate.check(Array.isArray(header) ? header[0] : header, client);
       if (!result.ok) {
         send(res, 402, gate.paymentRequired(result.code));
         return;

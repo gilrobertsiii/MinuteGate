@@ -54,8 +54,11 @@ export interface GateOptions {
    * Per-client limit on failed payment checks, keyed by the client key the
    * caller passes to `check()` (`createGateServer` passes the client IP). A
    * client at the limit is refused until its window ends; `createGateServer`
-   * answers it with `429` and `Retry-After`. Failures that end in
-   * `paypal_unavailable` do not count. `false` disables the limit.
+   * answers it with `429` and `Retry-After`. A check counts toward the limit
+   * from the moment it starts until it finishes, so overlapping checks from one
+   * client cannot all pass `clientRetryAfter()` before any of them fails; once
+   * it finishes, a check that succeeded or ended in `paypal_unavailable` is
+   * given back and does not count. `false` disables the limit.
    * Default `{ maxFailures: 60, windowSeconds: 60, maxClients: 10000 }`.
    */
   clientFailureLimit?: false | ClientFailureLimit;
@@ -169,8 +172,9 @@ export class MinuteGate {
 
   /**
    * Seconds until `client` may make another payment check, or 0 when it is
-   * under the per-client failure limit (or the limit is disabled). Call it
-   * before `check()`; `createGateServer` does.
+   * under the per-client failure limit (or the limit is disabled). Checks from
+   * `client` that are still in flight count toward the limit. Call it before
+   * `check()`; `createGateServer` does.
    */
   clientRetryAfter(client: string): number {
     if (!this.clientLimit) return 0;
@@ -185,8 +189,13 @@ export class MinuteGate {
     return Math.max(1, Math.ceil((entry.resetAt - now) / 1000));
   }
 
-  private recordClientFailure(client: string): void {
-    if (!this.clientLimit) return;
+  /**
+   * Counts a failure against `client` in its current window and returns that
+   * window, or undefined when the limit is disabled. Synchronous, so a check
+   * that calls it before its first await is seen by every later caller.
+   */
+  private recordClientFailure(client: string): ClientWindow | undefined {
+    if (!this.clientLimit) return undefined;
     const now = this.now();
     let entry = this.clients.get(client);
     if (entry && now >= entry.resetAt) {
@@ -204,6 +213,17 @@ export class MinuteGate {
       this.clients.set(client, entry);
     }
     entry.failures++;
+    return entry;
+  }
+
+  /**
+   * Gives back one failure counted on `entry` by `recordClientFailure`. If the
+   * window has since been replaced, only the old object changes, which is
+   * harmless. A window left with no failures is dropped, as if never opened.
+   */
+  private releaseClientFailure(client: string, entry: ClientWindow): void {
+    entry.failures = Math.max(0, entry.failures - 1);
+    if (entry.failures === 0 && this.clients.get(client) === entry) this.clients.delete(client);
   }
 
   private rememberNotFound(orderId: string): void {
@@ -298,12 +318,19 @@ export class MinuteGate {
    * capture must match the reference, amount and currency the server issued.
    *
    * `client` (for example the client IP) is the key for the per-client failure
-   * limit: a failed check is counted against it. This method does not refuse a
-   * client that is over the limit; call `clientRetryAfter(client)` first.
+   * limit. The check counts against it as a failure as soon as it starts, before
+   * any PayPal lookup, so in-flight checks count toward the limit until they
+   * finish; a check that succeeds or ends in `paypal_unavailable` is then given
+   * back. This method does not refuse a client that is over the limit; call
+   * `clientRetryAfter(client)` first, with no await between the two calls.
    */
   async check(headerValue: string | undefined, client?: string): Promise<CheckResult> {
+    // Count before the first await so concurrent checks from this client see it.
+    const held = client !== undefined ? this.recordClientFailure(client) : undefined;
     const result = await this.checkProof(headerValue);
-    if (!result.ok && client !== undefined && result.code !== "paypal_unavailable") this.recordClientFailure(client);
+    if (held && client !== undefined && (result.ok || result.code === "paypal_unavailable")) {
+      this.releaseClientFailure(client, held);
+    }
     return result;
   }
 

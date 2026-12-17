@@ -305,6 +305,95 @@ test("tracked clients are bounded, swept with their window, and outages are not 
   assert.equal(gate.clientRetryAfter("payer"), 0);
 });
 
+/**
+ * PayPal stub whose lookups hang until `release()` answers each with a captured
+ * order; `refs` maps each order id to the reference it should carry.
+ */
+function hangingPayPal(): {
+  paypal: PayPalSandboxClient;
+  calls: () => number;
+  release: () => void;
+  refs: Map<string, string>;
+} {
+  const waiting: Array<() => void> = [];
+  const refs = new Map<string, string>();
+  const stub = stubPayPal(
+    (id) => new Promise<Order>((resolve) => waiting.push(() => resolve(captured(id, refs.get(id) ?? "")))),
+  );
+  return {
+    paypal: stub.paypal,
+    calls: stub.calls,
+    release: () => {
+      for (const answer of waiting.splice(0)) answer();
+    },
+    refs,
+  };
+}
+
+test("in-flight checks count toward the client failure limit, so a burst cannot outrun it", async () => {
+  const stub = hangingPayPal();
+  const gate = gateWith(stub.paypal, { clientFailureLimit: { maxFailures: 3, windowSeconds: 60 } });
+
+  // Eight overlapping proofs for distinct issued references from one client,
+  // each gated the way createGateServer gates it: clientRetryAfter, then check.
+  const started: Array<Promise<Awaited<ReturnType<MinuteGate["check"]>>>> = [];
+  let refused = 0;
+  for (let i = 0; i < 8; i++) {
+    const reference = gate.paymentRequired().reference;
+    stub.refs.set(`BURST-${i}`, reference);
+    if (gate.clientRetryAfter("burst") > 0) {
+      refused++;
+      continue;
+    }
+    started.push(gate.check(formatProof({ reference, orderId: `BURST-${i}` }), "burst"));
+  }
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(started.length, 3);
+  assert.equal(refused, 5);
+  assert.equal(stub.calls(), 3, "at most maxFailures checks reach PayPal");
+  assert.ok(gate.clientRetryAfter("burst") > 0, "the client is held while its checks are in flight");
+
+  // They all succeed: the provisional counts are given back.
+  stub.release();
+  const results = await Promise.all(started);
+  assert.ok(results.every((r) => r.ok));
+  assert.equal(gate.clientRetryAfter("burst"), 0);
+  assert.equal(gate.stats().clients, 0, "a window with only successes is not kept");
+});
+
+test("createGateServer answers 429 to a burst of overlapping proofs beyond the limit", async () => {
+  const stub = hangingPayPal();
+  const gate = gateWith(stub.paypal, { clientFailureLimit: { maxFailures: 3, windowSeconds: 60 } });
+  const server = createGateServer(gate);
+  const url = await listen(server);
+  try {
+    const requests = Array.from({ length: 6 }, (_, i) => {
+      const reference = gate.paymentRequired().reference;
+      stub.refs.set(`HTTP-${i}`, reference);
+      return fetch(url, { headers: { [PROOF_HEADER]: formatProof({ reference, orderId: `HTTP-${i}` }) } });
+    });
+    // Wait until every request has been either refused or has reached PayPal.
+    const statuses: number[] = [];
+    const settled = requests.map((p) =>
+      p.then(async (res) => {
+        statuses.push(res.status);
+        await res.json();
+      }),
+    );
+    for (let i = 0; i < 200 && statuses.length + stub.calls() < 6; i++) await new Promise((r) => setTimeout(r, 5));
+    assert.equal(stub.calls(), 3);
+    assert.deepEqual(statuses, [429, 429, 429]);
+    assert.equal(gate.stats().clients, 1, "the client's window holds its in-flight checks");
+
+    stub.release();
+    await Promise.all(settled);
+    assert.deepEqual(statuses.slice(3), [200, 200, 200]);
+    assert.equal(gate.stats().clients, 0);
+  } finally {
+    await close(server);
+  }
+});
+
 // ---- eviction preference ----
 
 test("the reference cap drops references that never started a check before ones that did", async () => {

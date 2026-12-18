@@ -70,6 +70,17 @@ export interface GateOptions {
    * Default `{ maxFailures: 60, windowSeconds: 60, maxClients: 10000 }`.
    */
   clientFailureLimit?: false | ClientFailureLimit;
+  /**
+   * Per-client limit on new references, keyed by the client key the caller
+   * passes to `paymentRequired()` or `paymentRequiredFor()` (`createGateServer`
+   * passes the client IP). Only a newly issued reference counts; a 402 that
+   * repeats an existing reference does not. A client at the limit gets
+   * `ClientIssueLimitError`, which `createGateServer` answers with `429` and
+   * `Retry-After`. Without it, one client could fill `maxReferences` and lock
+   * every new payer out until references expire. `false` disables the limit.
+   * Default `{ maxReferences: 20, windowSeconds: 60, maxClients: 10000 }`.
+   */
+  clientIssueLimit?: false | ClientIssueLimit;
   /** Clock override for tests. */
   now?: () => number;
 }
@@ -77,6 +88,15 @@ export interface GateOptions {
 export interface ClientFailureLimit {
   /** Failed checks allowed per client per window. Default 60. */
   maxFailures?: number;
+  /** Length of the fixed window, in seconds. Default 60. */
+  windowSeconds?: number;
+  /** Most clients tracked at once; the oldest window is dropped first. Default 10000. */
+  maxClients?: number;
+}
+
+export interface ClientIssueLimit {
+  /** New references allowed per client per window. Default 20. */
+  maxReferences?: number;
   /** Length of the fixed window, in seconds. Default 60. */
   windowSeconds?: number;
   /** Most clients tracked at once; the oldest window is dropped first. Default 10000. */
@@ -92,6 +112,8 @@ export interface GateStats {
   notFoundOrders: number;
   /** Clients tracked by the per-client failure limit. */
   clients: number;
+  /** Clients tracked by the per-client new-reference limit. */
+  issuingClients: number;
 }
 
 interface Issued {
@@ -127,6 +149,16 @@ export type CheckResult =
 
 export class ReferenceCapacityError extends Error {}
 
+/** Thrown when a client has used up its new references for the current window. */
+export class ClientIssueLimitError extends Error {
+  constructor(
+    /** Seconds until the client may get a new reference. */
+    readonly retryAfter: number,
+  ) {
+    super("Client new-reference limit reached");
+  }
+}
+
 export class MinuteGate {
   private readonly issued = new Map<string, Issued>();
   // order id -> time (ms) after which it may be forgotten. An order id only ever
@@ -157,6 +189,9 @@ export class MinuteGate {
   private readonly clientLimit: Required<ClientFailureLimit> | null;
   // client key -> failures in the current fixed window.
   private readonly clients = new Map<string, ClientWindow>();
+  private readonly issueLimit: Required<ClientIssueLimit> | null;
+  // client key -> new references issued in the current fixed window.
+  private readonly issuing = new Map<string, ClientWindow>();
   private lastSweep = -Infinity;
 
   constructor(private readonly opts: GateOptions) {
@@ -180,6 +215,15 @@ export class MinuteGate {
             windowSeconds: Math.max(1, limit?.windowSeconds ?? 60),
             maxClients: Math.max(1, Math.floor(limit?.maxClients ?? 10_000)),
           };
+    const issue = opts.clientIssueLimit;
+    this.issueLimit =
+      issue === false
+        ? null
+        : {
+            maxReferences: Math.max(1, Math.floor(issue?.maxReferences ?? 20)),
+            windowSeconds: Math.max(1, issue?.windowSeconds ?? 60),
+            maxClients: Math.max(1, Math.floor(issue?.maxClients ?? 10_000)),
+          };
   }
 
   /** Current sizes of the in-memory stores. */
@@ -190,6 +234,7 @@ export class MinuteGate {
       pending: this.pendingRefs.size,
       notFoundOrders: this.notFound.size,
       clients: this.clients.size,
+      issuingClients: this.issuing.size,
     };
   }
 
@@ -249,6 +294,34 @@ export class MinuteGate {
     if (entry.failures === 0 && this.clients.get(client) === entry) this.clients.delete(client);
   }
 
+  /**
+   * Counts one new reference against `client`, or throws ClientIssueLimitError
+   * when its window is used up. Runs before anything is stored.
+   */
+  private takeIssue(client: string): void {
+    if (!this.issueLimit) return;
+    const now = this.now();
+    let entry = this.issuing.get(client);
+    if (entry && now >= entry.resetAt) {
+      this.issuing.delete(client);
+      entry = undefined;
+    }
+    if (!entry) {
+      // Map iteration is insertion order, so this drops the oldest window first.
+      while (this.issuing.size >= this.issueLimit.maxClients) {
+        const oldest = this.issuing.keys().next();
+        if (oldest.done) break;
+        this.issuing.delete(oldest.value);
+      }
+      entry = { failures: 0, resetAt: now + this.issueLimit.windowSeconds * 1000 };
+      this.issuing.set(client, entry);
+    }
+    if (entry.failures >= this.issueLimit.maxReferences) {
+      throw new ClientIssueLimitError(Math.max(1, Math.ceil((entry.resetAt - now) / 1000)));
+    }
+    entry.failures++;
+  }
+
   private rememberNotFound(orderId: string, owner?: string): void {
     if (this.notFoundTtlMs <= 0) return;
     this.notFound.delete(orderId);
@@ -292,11 +365,16 @@ export class MinuteGate {
     if (this.issued.size >= this.maxReferences) throw new ReferenceCapacityError("Reference capacity reached");
   }
 
-  /** Issues a new single-use reference and returns the 402 body. */
-  paymentRequired(error?: RejectionCode): PaymentRequired {
+  /**
+   * Issues a new single-use reference and returns the 402 body. When `client`
+   * is given, the reference counts against that client's new-reference limit
+   * (`clientIssueLimit`), and ClientIssueLimitError is thrown once it is used up.
+   */
+  paymentRequired(error?: RejectionCode, client?: string): PaymentRequired {
     const reference = `mg_${randomBytes(12).toString("base64url")}`;
     const amount = totalFor(this.rate.price, this.rate.quantity);
     this.makeRoom();
+    if (client !== undefined) this.takeIssue(client);
     const expiresAt = this.now() + this.ttlMs;
     const issued: Issued = { amount, currency: this.currency, rate: this.rate, expiresAt, used: false, lookups: 0 };
     this.issued.set(reference, issued);
@@ -311,14 +389,15 @@ export class MinuteGate {
    * expiry, with order checks left and no other check in flight), the body
    * repeats that reference with its original terms so the client can pay or
    * retry against it. Otherwise, `amount_mismatch` and `currency_mismatch`
-   * included, it issues a new reference, as `paymentRequired(error)` does.
+   * included, it issues a new reference, as `paymentRequired(error, client)`
+   * does; only that new reference counts against the client's limit.
    */
-  paymentRequiredFor(reference: string | undefined, error?: RejectionCode): PaymentRequired {
+  paymentRequiredFor(reference: string | undefined, error?: RejectionCode, client?: string): PaymentRequired {
     if (reference !== undefined && (error === undefined || REFERENCE_REUSE_CODES.includes(error))) {
       const issued = this.issued.get(reference);
       if (issued && this.isUsable(reference, issued)) return this.body(reference, issued, error);
     }
-    return this.paymentRequired(error);
+    return this.paymentRequired(error, client);
   }
 
   private isUsable(reference: string, issued: Issued): boolean {
@@ -462,7 +541,7 @@ function send(res: ServerResponse, status: number, body: unknown, headers: Recor
 
 export interface GateServerOptions {
   /**
-   * Key the per-client failure limit on the last address in `X-Forwarded-For`
+   * Key the per-client limits on the last address in `X-Forwarded-For`
    * (the one added by the single trusted proxy in front of this server) instead
    * of the socket address. Only enable this behind a proxy that sets the
    * header; otherwise clients can pick their own key. Default false.
@@ -470,7 +549,7 @@ export interface GateServerOptions {
   trustForwardedFor?: boolean;
 }
 
-/** The key the per-client failure limit uses for a request. */
+/** The key the per-client limits use for a request. */
 export function clientKey(req: IncomingMessage, opts: GateServerOptions = {}): string {
   if (opts.trustForwardedFor) {
     const raw = req.headers["x-forwarded-for"];
@@ -484,8 +563,9 @@ export function clientKey(req: IncomingMessage, opts: GateServerOptions = {}): s
 /**
  * Small HTTP server exposing one gated resource at GET /resource. A client
  * over the gate's per-client failure limit gets `429` with `Retry-After` and
- * `{"error":"too_many_requests"}` when it sends a proof; requests without a
- * proof still get a 402.
+ * `{"error":"too_many_requests"}` when it sends a proof. A client that has used
+ * up its new references (`clientIssueLimit`) gets the same `429` when its
+ * request would need a new one.
  */
 export function createGateServer(gate: MinuteGate, opts: GateServerOptions = {}): Server {
   return createServer(async (req: IncomingMessage, res: ServerResponse) => {
@@ -496,11 +576,11 @@ export function createGateServer(gate: MinuteGate, opts: GateServerOptions = {})
         return;
       }
       const header = req.headers[PROOF_HEADER];
+      const client = clientKey(req, opts);
       if (header === undefined) {
-        send(res, 402, gate.paymentRequired());
+        send(res, 402, gate.paymentRequired(undefined, client));
         return;
       }
-      const client = clientKey(req, opts);
       const retryAfter = gate.clientRetryAfter(client);
       if (retryAfter > 0) {
         send(res, 429, { error: "too_many_requests" }, { "retry-after": String(retryAfter) });
@@ -511,7 +591,7 @@ export function createGateServer(gate: MinuteGate, opts: GateServerOptions = {})
       if (!result.ok) {
         // Same reference again after a reusable failure while it is usable;
         // otherwise a new one (SPEC.md section 4).
-        send(res, 402, gate.paymentRequiredFor(parseProof(proof)?.reference, result.code));
+        send(res, 402, gate.paymentRequiredFor(parseProof(proof)?.reference, result.code, client));
         return;
       }
       send(
@@ -521,6 +601,10 @@ export function createGateServer(gate: MinuteGate, opts: GateServerOptions = {})
         { [RECEIPT_HEADER]: result.captureId },
       );
     } catch (error) {
+      if (error instanceof ClientIssueLimitError) {
+        send(res, 429, { error: "too_many_requests" }, { "retry-after": String(error.retryAfter) });
+        return;
+      }
       if (error instanceof ReferenceCapacityError) {
         send(res, 503, { error: "reference_capacity" }, { "retry-after": "30" });
         return;

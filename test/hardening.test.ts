@@ -214,7 +214,8 @@ test("a client over the failure limit gets 429 with Retry-After until its window
 });
 
 test("the failure limit can be disabled", async () => {
-  const gate = gateWith(stubPayPal(notFound).paypal, { clientFailureLimit: false });
+  // Each garbage proof needs a new reference, so the new-reference limit is off too.
+  const gate = gateWith(stubPayPal(notFound).paypal, { clientFailureLimit: false, clientIssueLimit: false });
   const server = createGateServer(gate);
   const url = await listen(server);
   try {

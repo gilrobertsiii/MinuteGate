@@ -148,7 +148,7 @@ test("used order ids are forgotten with their reference, and replays stay reject
 
   clock += 121_000;
   gate.sweep();
-  assert.deepEqual(gate.stats(), { references: 0, usedOrders: 0, pending: 0, notFoundOrders: 0, clients: 0 });
+  assert.deepEqual(gate.stats(), { references: 0, usedOrders: 0, pending: 0, notFoundOrders: 0, clients: 0, issuingClients: 0 });
   // The original reference is gone, so the old proof cannot unlock anything.
   assert.deepEqual(await gate.check(formatProof({ reference: current, orderId: "ORDERA" })), {
     ok: false,

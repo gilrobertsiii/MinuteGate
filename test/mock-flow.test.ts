@@ -60,12 +60,14 @@ async function waitForLookups(n: number): Promise<void> {
 before(async () => {
   mock = await startMockPayPal();
   paypal = new PayPalSandboxClient({ ...mock.credentials, baseUrl: mock.baseUrl });
-  server = createGateServer(new MinuteGate({ paypal, ttlSeconds: 600, now: () => clock }));
+  // Every test here comes from one loopback client, so the per-client
+  // new-reference limit is off; test/issue-limit.test.ts covers it.
+  server = createGateServer(new MinuteGate({ paypal, ttlSeconds: 600, now: () => clock, clientIssueLimit: false }));
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/resource`;
 
   controlled = new ControlledPayPal({ ...mock.credentials, baseUrl: mock.baseUrl });
-  controlledServer = createGateServer(new MinuteGate({ paypal: controlled, ttlSeconds: 600, now: () => clock }));
+  controlledServer = createGateServer(new MinuteGate({ paypal: controlled, ttlSeconds: 600, now: () => clock, clientIssueLimit: false }));
   await new Promise<void>((resolve) => controlledServer.listen(0, "127.0.0.1", resolve));
   controlledUrl = `http://127.0.0.1:${(controlledServer.address() as AddressInfo).port}/resource`;
 });

@@ -142,7 +142,8 @@ retries still get `reference_expired` or `reference_used`, then it is dropped an
 `unknown_reference`. At most `maxReferences` (default 10000) references are held.
 At capacity a request requiring a new reference returns 503 `reference_capacity`
 with Retry-After: 30. The in-process API throws ReferenceCapacityError.
-Existing proofs still work, including a buyer's first attempt. Sweeps run
+Existing proofs still work, including a buyer's first attempt. The per-client
+`clientIssueLimit` below keeps one client from filling the store. Sweeps run
 at most every 30 seconds by default during traffic. Outbound PayPal calls time out after
 `timeoutMs` (default 10000 ms) and surface as `paypal_unavailable`.
 
@@ -165,9 +166,16 @@ The example server also limits PayPal lookups:
   `false` disables): failed checks allowed per client per fixed window, keyed by the socket's
   remote address. Failures that end in `paypal_unavailable` are not counted. A client at the
   limit that sends a proof gets `429 Too Many Requests` with `Retry-After` and
-  `{"error":"too_many_requests"}`; requests without a proof still get a `402`. The
-  `X-Forwarded-For` header is used only when the server is created with
-  `trustForwardedFor: true`, and then only its last entry (the one the trusted proxy added).
+  `{"error":"too_many_requests"}`.
+- `clientIssueLimit` (default `{ maxReferences: 20, windowSeconds: 60, maxClients: 10000 }`,
+  `false` disables): new references issued per client per fixed window. Only a newly issued
+  reference counts; a `402` that repeats the proof's reference (section 4) does not. A client
+  at the limit whose request needs a new reference gets the same `429` with `Retry-After`.
+  With the defaults and a 15-minute reference lifetime, one client can hold at most 300 of the
+  10000 references.
+- Both limits key on the socket's remote address. The `X-Forwarded-For` header is used only
+  when the server is created with `trustForwardedFor: true`, and then only its last entry (the
+  one the trusted proxy added).
 
 The PayPal client refuses a plain-http base URL (such as the in-process mock) when
 `NODE_ENV=production`. The mock is exported from `minutegate/testing`; the 0.2 prerelease removes the deprecated main-entry aliases.

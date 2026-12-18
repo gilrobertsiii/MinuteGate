@@ -30,8 +30,7 @@ export interface GateOptions {
   retainSeconds?: number;
   /**
    * Upper bound on references held in memory. When reached, expired entries
-   * are swept first, then the oldest entries that are not mid-check are
-   * dropped (a dropped reference reads as `unknown_reference`). Default 10000.
+   * are swept first. New issuance fails at capacity. Default 10000.
    */
   maxReferences?: number;
   /** Minimum time between background sweeps of expired entries, in ms. Default 30000. */
@@ -103,8 +102,6 @@ interface Issued {
   used: boolean;
   /** Order checks made for this reference (paypal_unavailable is not counted). */
   lookups: number;
-  /** Time of the latest check that reached the PayPal lookup stage. */
-  checkedAt?: number;
 }
 
 interface NotFoundEntry {
@@ -127,6 +124,8 @@ interface ClientWindow {
 export type CheckResult =
   | { ok: true; captureId: string; reference: string }
   | { ok: false; code: RejectionCode };
+
+export class ReferenceCapacityError extends Error {}
 
 export class MinuteGate {
   private readonly issued = new Map<string, Issued>();
@@ -165,7 +164,8 @@ export class MinuteGate {
     this.currency = opts.currency ?? "USD";
     this.ttlMs = (opts.ttlSeconds ?? 900) * 1000;
     this.retainMs = (opts.retainSeconds ?? opts.ttlSeconds ?? 900) * 1000;
-    this.maxReferences = Math.max(1, Math.floor(opts.maxReferences ?? 10_000));
+    this.maxReferences = opts.maxReferences ?? 10_000;
+    if (!Number.isSafeInteger(this.maxReferences) || this.maxReferences < 1) throw new RangeError("Invalid reference limit");
     this.sweepIntervalMs = opts.sweepIntervalMs ?? 30_000;
     this.now = opts.now ?? Date.now;
     this.maxLookups = Math.max(1, Math.floor(opts.maxLookupsPerReference ?? 3));
@@ -285,33 +285,11 @@ export class MinuteGate {
     if (this.now() - this.lastSweep >= this.sweepIntervalMs) this.sweep();
   }
 
-  /**
-   * Makes room for one more reference, keeping the store at most maxReferences.
-   * Oldest first, in two passes: references that have not started a payment
-   * check go first, then (only if still full) unexpired references that have.
-   * References with a check in flight are never dropped.
-   */
+  // A buyer may still be approving an order before the first proof arrives.
+  // Refuse new issuance rather than invalidate any outstanding reference.
   private makeRoom(): void {
     this.maybeSweep();
-    if (this.issued.size < this.maxReferences) return;
-    this.sweep();
-    const now = this.now();
-    const recentlyChecked = (entry: Issued) => entry.checkedAt !== undefined && !entry.used && now <= entry.expiresAt;
-    // Map iteration is insertion order, so each pass drops the oldest first.
-    for (const pass of [false, true]) {
-      for (const [ref, entry] of this.issued) {
-        if (this.issued.size < this.maxReferences) break;
-        if (this.pendingRefs.has(ref)) continue;
-        if (!pass && recentlyChecked(entry)) continue;
-        this.issued.delete(ref);
-      }
-      if (this.issued.size < this.maxReferences) break;
-    }
-    while (this.usedOrders.size > this.maxReferences) {
-      const oldest = this.usedOrders.keys().next();
-      if (oldest.done) break;
-      this.usedOrders.delete(oldest.value);
-    }
+    if (this.issued.size >= this.maxReferences) throw new ReferenceCapacityError("Reference capacity reached");
   }
 
   /** Issues a new single-use reference and returns the 402 body. */
@@ -407,7 +385,6 @@ export class MinuteGate {
     // reference whether it is answered from the gate's records or by PayPal, so
     // neither the code nor the remaining budget shows whether the order exists.
     issued.lookups++;
-    issued.checkedAt = now;
     // An order that already unlocked a reference can only be presented again
     // with a different reference (its own is used), which PayPal's custom_id
     // check would refuse anyway.
@@ -543,7 +520,11 @@ export function createGateServer(gate: MinuteGate, opts: GateServerOptions = {})
         { message: "Access granted to the MinuteGate example resource.", reference: result.reference },
         { [RECEIPT_HEADER]: result.captureId },
       );
-    } catch {
+    } catch (error) {
+      if (error instanceof ReferenceCapacityError) {
+        send(res, 503, { error: "reference_capacity" }, { "retry-after": "30" });
+        return;
+      }
       send(res, 500, { error: "internal_error" });
     }
   });

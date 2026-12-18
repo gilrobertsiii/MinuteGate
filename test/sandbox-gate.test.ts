@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+const legacy = JSON.parse(readFileSync("contracts/legacy.json","utf8")).sandbox;
 import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -29,10 +31,12 @@ test("two billers quote and fulfill over HTTP; pending, wrong biller and restart
     assert.notEqual(api.payeeId,parking.payeeId);
     assert.equal((await send("api",api.id,"unpaid")).status,202);
     assert.equal((await send("api",api.id,"unpaid","other")).status,409);
+    const expired = store.issue({...api,id:"mg_00000000-0000-0000-0000-000000000000",expiresAt:1});
+    assert.equal((await send("api",expired.id,"pending")).status,legacy.expired);
     const paid = payments.settle(api);
-    assert.equal((await send("parking",api.id,paid)).status,404);
+    assert.equal((await send("parking",api.id,paid)).status,legacy.wrongBiller);
     const first = await send("api",api.id,paid);
-    assert.equal(first.status,200);
+    assert.equal(first.status,legacy.success);
     assert.equal(first.headers.get("cache-control"),"no-store");
     const receipt = await first.json();
     const parkingPaid = await send("parking",parking.id,payments.settle(parking));
@@ -42,7 +46,7 @@ test("two billers quote and fulfill over HTTP; pending, wrong biller and restart
     store = new QuoteStore(join(tmp,"gate.sqlite"));
     server = await startSandboxGate(store,payments.adapters);
     const results = await Promise.all([send("api",api.id,paid),send("api",api.id,paid)]);
-    for (const res of results) { assert.equal(res.status,200); assert.deepEqual(await res.json(),receipt); }
+    for (const res of results) { assert.equal(res.status,legacy.replay); assert.deepEqual(await res.json(),receipt); }
   } finally { if(server.listening) await stop(); rmSync(tmp,{recursive:true,force:true}); }
 });
 

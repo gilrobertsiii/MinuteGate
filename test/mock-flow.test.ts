@@ -2,6 +2,8 @@
 
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+const legacy = JSON.parse(readFileSync("contracts/legacy.json","utf8")).resource;
 import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
 import { MinuteGate, createGateServer } from "../src/server.js";
@@ -106,13 +108,13 @@ test("happy path: create, approve, capture, retry -> 200 with receipt", async ()
   assert.match(pending.approveUrl, /\/mock\/checkoutnow\?token=/);
   await mock.approve(pending.order.id);
   const done = await finishPayment(paypal, url, req.reference, pending.order.id);
-  assert.equal(done.status, 200);
+  assert.equal(done.status, legacy.success);
   assert.match(done.receipt ?? "", /^CAP-/);
 
   // Replaying the same proof is rejected.
   const replay = await retryWithProof(url, req.reference, pending.order.id);
   assert.equal(replay.status, 402);
-  assert.equal((replay.body as PaymentRequired).error, "reference_used");
+  assert.equal((replay.body as PaymentRequired).error, legacy.replay);
 });
 
 test("rejects a captured order whose amount does not match", async () => {
@@ -143,7 +145,7 @@ test("rejects a captured order carrying a different reference, with the same cod
   const orderId = await captured({ amount: reqA.amount, currency: reqA.currency, reference: reqB.reference });
   const r = await retryWithProof(url, reqA.reference, orderId);
   assert.equal(r.status, 402);
-  assert.equal((r.body as PaymentRequired).error, "order_not_found");
+  assert.equal((r.body as PaymentRequired).error, legacy.wrongReference);
 });
 
 test("an order already used for one reference cannot unlock another", async () => {
@@ -189,7 +191,7 @@ test("rejects an expired reference", async () => {
   clock += 601_000;
   try {
     const r = await retryWithProof(url, req.reference, orderId);
-    assert.equal((r.body as PaymentRequired).error, "reference_expired");
+    assert.equal((r.body as PaymentRequired).error, legacy.expired);
   } finally {
     clock -= 601_000;
   }

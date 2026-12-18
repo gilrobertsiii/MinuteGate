@@ -1,7 +1,6 @@
 # MinuteGate HTTP 402 payment flow (spec 0.1, draft)
 
-This document describes the payment-request flow implemented by the code in this
-repository. Payments run against the PayPal sandbox only; no real money moves.
+This document covers the legacy PayPal sandbox resource only. See the [SDK 0.2 draft](docs/sdk-0.2.md) for merchant quotes and the [two-biller lab](docs/release-0.1.md) for local SQLite receipts. No real money moves.
 
 ## Roles
 
@@ -140,9 +139,11 @@ The example server keeps references in memory, so they reset when it restarts.
 Memory is bounded: an expired or used reference (and the order id that used it) is
 remembered for `retainSeconds` after it expires (default: the reference lifetime) so late
 retries still get `reference_expired` or `reference_used`, then it is dropped and reads as
-`unknown_reference`. At most `maxReferences` (default 10000) references are held; past that
-the oldest that are not mid-check are dropped first; references that have not yet started a
-payment check are dropped before unexpired ones that have. Outbound PayPal calls time out after
+`unknown_reference`. At most `maxReferences` (default 10000) references are held.
+At capacity a request requiring a new reference returns 503 `reference_capacity`
+with Retry-After: 30. The in-process API throws ReferenceCapacityError.
+Existing proofs still work, including a buyer's first attempt. Sweeps run
+at most every 30 seconds by default during traffic. Outbound PayPal calls time out after
 `timeoutMs` (default 10000 ms) and surface as `paypal_unavailable`.
 
 The example server also limits PayPal lookups:
@@ -169,8 +170,7 @@ The example server also limits PayPal lookups:
   `trustForwardedFor: true`, and then only its last entry (the one the trusted proxy added).
 
 The PayPal client refuses a plain-http base URL (such as the in-process mock) when
-`NODE_ENV=production`. The mock is exported from `minutegate/testing`; its exports from the
-main `minutegate` entry are deprecated.
+`NODE_ENV=production`. The mock is exported from `minutegate/testing`; the 0.2 prerelease removes the deprecated main-entry aliases.
 
 ## Wire examples and parser behavior
 

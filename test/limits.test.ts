@@ -5,7 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { MinuteGate } from "../src/server.js";
+import { MinuteGate, createGateServer, ReferenceCapacityError } from "../src/server.js";
 import { PayPalError, PayPalSandboxClient, type Order } from "../src/paypal.js";
 import { requestResource } from "../src/client.js";
 import { startMockPayPal } from "../src/mock-paypal.js";
@@ -75,6 +75,10 @@ test("a flood of 402s (including failed retries) stays under maxReferences", asy
     maxReferences: 50,
   });
   for (let i = 0; i < 1000; i++) {
+    if (i >= 25) {
+      assert.throws(() => gate.paymentRequired(), ReferenceCapacityError);
+      continue;
+    }
     const req = gate.paymentRequired();
     // A failed check whose reference cannot be offered again mints a new one on the 402 (SPEC section 4); that must stay bounded too.
     const r = await gate.check(formatProof({ reference: req.reference, orderId: `X${i}` }));
@@ -91,7 +95,8 @@ test("the newest references survive the cap and still unlock", async () => {
     maxReferences: 10,
   });
   let last = "";
-  for (let i = 0; i < 100; i++) last = gate.paymentRequired().reference;
+  for (let i = 0; i < 10; i++) last = gate.paymentRequired().reference;
+  assert.throws(() => gate.paymentRequired(), ReferenceCapacityError);
   const ok = await gate.check(formatProof({ reference: last, orderId: "ORDERLAST" }));
   assert.equal(ok.ok, true);
 });
@@ -109,7 +114,8 @@ test("a reference with a check in flight is never evicted by the cap", async () 
   });
   target = gate.paymentRequired().reference;
   const inFlight = gate.check(formatProof({ reference: target, orderId: "ORDERHELD" }));
-  for (let i = 0; i < 50; i++) gate.paymentRequired();
+  for (let i = 0; i < 4; i++) gate.paymentRequired();
+  for (let i = 0; i < 50; i++) assert.throws(() => gate.paymentRequired(), ReferenceCapacityError);
   assert.ok(gate.stats().references <= 5);
   release();
   const result = await inFlight;
@@ -260,4 +266,24 @@ test("mock PayPal drops old orders and expired tokens", async () => {
   } finally {
     await mock.close();
   }
+});
+
+test("an approving payer survives saturation before the first proof and capacity recovers", async (t) => {
+  let clock = 1000;
+  let first = "";
+  const gate = new MinuteGate({
+    paypal: stubPayPal(async (id) => capturedOrder(id, first)),
+    maxReferences: 1, ttlSeconds: 1, retainSeconds: 1, now: () => clock
+  });
+  const server = createGateServer(gate);
+  t.after(() => { server.close(); });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const url = "http://127.0.0.1:" + (server.address() as AddressInfo).port + "/resource";
+  first = gate.paymentRequired().reference;
+  const full = await fetch(url);
+  assert.equal(full.status, 503);
+  assert.equal(full.headers.get("retry-after"), "30");
+  assert.equal((await gate.check(formatProof({ reference: first, orderId: "BUYER" }))).ok, true);
+  clock += 31000;
+  assert.equal((await fetch(url)).status, 402);
 });

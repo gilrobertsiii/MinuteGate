@@ -398,7 +398,7 @@ test("createGateServer answers 429 to a burst of overlapping proofs beyond the l
 
 // ---- eviction preference ----
 
-test("the reference cap drops references that never started a check before ones that did", async () => {
+test("a checked reference survives saturation", async () => {
   let target = "";
   let capturedYet = false;
   const stub = stubPayPal(async (id) => (capturedYet ? captured(id, target) : uncaptured(id, target)));
@@ -408,7 +408,8 @@ test("the reference cap drops references that never started a check before ones 
   assert.deepEqual(await gate.check(formatProof({ reference: target, orderId: "PAYER" })), { ok: false, code: "not_captured" });
 
   // A flood of fresh 402s does not push the checked reference out.
-  for (let i = 0; i < 100; i++) gate.paymentRequired();
+  for (let i = 0; i < 4; i++) gate.paymentRequired();
+  for (let i = 0; i < 100; i++) assert.throws(() => gate.paymentRequired(), /capacity/);
   assert.ok(gate.stats().references <= 5);
   capturedYet = true;
   assert.equal((await gate.check(formatProof({ reference: target, orderId: "PAYER" }))).ok, true);
@@ -417,10 +418,11 @@ test("the reference cap drops references that never started a check before ones 
 test("the reference cap still holds when every reference has started a check", async () => {
   const stub = stubPayPal(async (id) => uncaptured(id, "mg_somethingelse"));
   const gate = gateWith(stub.paypal, { maxReferences: 5 });
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 5; i++) {
     const ref = gate.paymentRequired().reference;
     await gate.check(formatProof({ reference: ref, orderId: `O${i}` }));
   }
+  assert.throws(() => gate.paymentRequired(), /capacity/);
   assert.ok(gate.stats().references <= 5, `references=${gate.stats().references}`);
 });
 
@@ -461,7 +463,7 @@ test("a plain-http PayPal base URL is refused when NODE_ENV=production", () => {
 
 // ---- minutegate/testing subpath ----
 
-test("minutegate/testing resolves through package exports and matches the deprecated main-entry exports", async () => {
+test("minutegate/testing resolves through package exports and isolates the mock from the main entry", async () => {
   // Variable specifiers so tsc does not try to resolve the package's own name.
   const testingSpecifier = "minutegate/testing";
   const mainSpecifier = "minutegate";
@@ -469,8 +471,8 @@ test("minutegate/testing resolves through package exports and matches the deprec
   const main = (await import(mainSpecifier)) as typeof import("../src/index.js");
   assert.equal(typeof testing.startMockPayPal, "function");
   assert.deepEqual(testing.MOCK_CREDENTIALS, { clientId: "mock-client-id", clientSecret: "mock-client-secret" });
-  assert.equal(main.startMockPayPal, testing.startMockPayPal);
-  assert.equal(main.MOCK_CREDENTIALS, testing.MOCK_CREDENTIALS);
+  assert.equal("startMockPayPal" in main, false);
+  assert.equal("MOCK_CREDENTIALS" in main, false);
   assert.equal(typeof main.MinuteGate, "function");
 
   const mock = await testing.startMockPayPal();

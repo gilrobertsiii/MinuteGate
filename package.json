@@ -1,15 +1,49 @@
 {
   "name": "minutegate",
-  "version": "0.1.0",
-  "description": "MinuteGate: HTTP 402 payment flow with a PayPal sandbox client (sandbox only).",
+  "version": "0.2.0-alpha.1",
+  "description": "MinuteGate TypeScript SDK and HTTP 402 test fixtures",
   "license": "Apache-2.0",
   "author": "Gil Roberts",
   "private": true,
   "type": "module",
   "exports": {
-    ".": "./dist/src/index.js",
-    "./testing": "./dist/src/testing.js",
-    "./package.json": "./package.json"
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "import": "./dist/src/index.js"
+    },
+    "./testing": {
+      "types": "./dist/src/testing.d.ts",
+      "import": "./dist/src/testing.js"
+    },
+    "./package.json": "./package.json",
+    "./core": {
+      "types": "./dist/src/sdk/core.d.ts",
+      "import": "./dist/src/sdk/core.js"
+    },
+    "./client": {
+      "types": "./dist/src/sdk/client.d.ts",
+      "import": "./dist/src/sdk/client.js"
+    },
+    "./server": {
+      "types": "./dist/src/sdk/server.d.ts",
+      "import": "./dist/src/sdk/server.js"
+    },
+    "./adapters": {
+      "types": "./dist/src/sdk/adapters.d.ts",
+      "import": "./dist/src/sdk/adapters.js"
+    },
+    "./stores": {
+      "types": "./dist/src/sdk/store.d.ts",
+      "import": "./dist/src/sdk/store.js"
+    },
+    "./stores/sqlite": {
+      "types": "./dist/src/sdk/sqlite.d.ts",
+      "import": "./dist/src/sdk/sqlite.js"
+    },
+    "./stores/postgres": {
+      "types": "./dist/src/sdk/postgres.d.ts",
+      "import": "./dist/src/sdk/postgres.js"
+    }
   },
   "engines": {
     "node": ">=20"
@@ -22,14 +56,32 @@
     "sandbox:server": "npm run build && node dist/examples/server.js",
     "sandbox:client": "npm run build --silent && node dist/examples/client.js",
     "verify:0.1": "node scripts/verify-0.1.mjs",
-    "sandbox:stripe": "npm run build && node dist/examples/stripe-realbox.js"
+    "sandbox:stripe": "npm run build && node dist/examples/stripe-realbox.js",
+    "test:pack": "npm run build && node scripts/test-pack.mjs"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^9.6.0",
     "@types/node": "^20.17.0",
+    "@types/pg": "^8.23.1",
+    "ajv": "^8.20.0",
+    "better-sqlite3": "^12.11.1",
+    "esbuild": "^0.25.12",
+    "pg": "^8.23.1",
     "typescript": "~5.6.3"
   },
-  "dependencies": {
+  "files": [
+    "dist/src",
+    "docs/sdk-0.2.md",
+    "contracts",
+    "SPEC.md",
+    "NOTICE"
+  ],
+  "peerDependencies": {
     "better-sqlite3": "^12.11.1"
+  },
+  "peerDependenciesMeta": {
+    "better-sqlite3": {
+      "optional": true
+    }
   }
 }

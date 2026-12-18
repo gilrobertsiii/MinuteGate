@@ -34,8 +34,13 @@ async function readProof(req: IncomingMessage) {
   return { quoteId: p.quoteId, method: p.method, proof: p.proof };
 }
 
-/** Local synthetic mock only. Provider fixtures never become a payable HTTP endpoint. */
-export function syntheticMockPayments() {
+/**
+ * Local synthetic mock only. Provider fixtures never become a payable HTTP endpoint.
+ * At most `maxTransactions` settled mock payments are kept (default 10000); past
+ * that the oldest is dropped and its proof then reads as pending.
+ */
+export function syntheticMockPayments(opts: { maxTransactions?: number } = {}) {
+  const maxTransactions = Math.max(1, Math.floor(opts.maxTransactions ?? 10_000));
   const transactions = new Map<string,SettledPayment>();
   const adapters = new Map<string,PaymentAdapter>([["mock",{
     async verify(quote, proof) {
@@ -47,8 +52,16 @@ export function syntheticMockPayments() {
   }]]);
   return {
     adapters,
+    /** Number of settled mock payments held, for tests. */
+    size: () => transactions.size,
     settle(q: Quote) {
       const transactionId = "mock_" + randomUUID();
+      // Map iteration is insertion order, so this drops the oldest first.
+      while (transactions.size >= maxTransactions) {
+        const oldest = transactions.keys().next();
+        if (oldest.done) break;
+        transactions.delete(oldest.value);
+      }
       transactions.set(transactionId,{
         status:"settled",transactionId,quoteId:q.id,billerId:q.billerId,payeeId:q.payeeId,
         resourceId:q.resourceId,method:"mock",currency:q.currency,amountMinor:q.amountMinor,settledAt:Date.now(),

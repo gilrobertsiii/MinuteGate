@@ -2,6 +2,8 @@
 
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+const legacy = JSON.parse(readFileSync("contracts/legacy.json","utf8")).resource;
 import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
 import { MinuteGate, createGateServer } from "../src/server.js";
@@ -58,12 +60,14 @@ async function waitForLookups(n: number): Promise<void> {
 before(async () => {
   mock = await startMockPayPal();
   paypal = new PayPalSandboxClient({ ...mock.credentials, baseUrl: mock.baseUrl });
-  server = createGateServer(new MinuteGate({ paypal, ttlSeconds: 600, now: () => clock }));
+  // Every test here comes from one loopback client, so the per-client
+  // new-reference limit is off; test/issue-limit.test.ts covers it.
+  server = createGateServer(new MinuteGate({ paypal, ttlSeconds: 600, now: () => clock, clientIssueLimit: false }));
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/resource`;
 
   controlled = new ControlledPayPal({ ...mock.credentials, baseUrl: mock.baseUrl });
-  controlledServer = createGateServer(new MinuteGate({ paypal: controlled, ttlSeconds: 600, now: () => clock }));
+  controlledServer = createGateServer(new MinuteGate({ paypal: controlled, ttlSeconds: 600, now: () => clock, clientIssueLimit: false }));
   await new Promise<void>((resolve) => controlledServer.listen(0, "127.0.0.1", resolve));
   controlledUrl = `http://127.0.0.1:${(controlledServer.address() as AddressInfo).port}/resource`;
 });
@@ -106,13 +110,13 @@ test("happy path: create, approve, capture, retry -> 200 with receipt", async ()
   assert.match(pending.approveUrl, /\/mock\/checkoutnow\?token=/);
   await mock.approve(pending.order.id);
   const done = await finishPayment(paypal, url, req.reference, pending.order.id);
-  assert.equal(done.status, 200);
+  assert.equal(done.status, legacy.success);
   assert.match(done.receipt ?? "", /^CAP-/);
 
   // Replaying the same proof is rejected.
   const replay = await retryWithProof(url, req.reference, pending.order.id);
   assert.equal(replay.status, 402);
-  assert.equal((replay.body as PaymentRequired).error, "reference_used");
+  assert.equal((replay.body as PaymentRequired).error, legacy.replay);
 });
 
 test("rejects a captured order whose amount does not match", async () => {
@@ -121,6 +125,12 @@ test("rejects a captured order whose amount does not match", async () => {
   const r = await retryWithProof(url, req.reference, orderId);
   assert.equal(r.status, 402);
   assert.equal((r.body as PaymentRequired).error, "amount_mismatch");
+  // A mismatch needs a new order, so the client gets a new reference (and with it
+  // a new create-order request id); amount and currency terms are unchanged.
+  const body = r.body as PaymentRequired;
+  assert.notEqual(body.reference, req.reference);
+  assert.equal(body.amount, req.amount);
+  assert.equal(body.currency, req.currency);
 });
 
 test("rejects a captured order whose currency does not match", async () => {
@@ -130,14 +140,14 @@ test("rejects a captured order whose currency does not match", async () => {
   assert.equal((r.body as PaymentRequired).error, "currency_mismatch");
 });
 
-test("rejects a captured order carrying a different reference", async () => {
+test("rejects a captured order carrying a different reference, with the same code as a missing order", async () => {
   const reqA = await fresh402();
   const reqB = await fresh402();
   // Order is tagged with reference B but presented as proof for reference A.
   const orderId = await captured({ amount: reqA.amount, currency: reqA.currency, reference: reqB.reference });
   const r = await retryWithProof(url, reqA.reference, orderId);
   assert.equal(r.status, 402);
-  assert.equal((r.body as PaymentRequired).error, "reference_mismatch");
+  assert.equal((r.body as PaymentRequired).error, legacy.wrongReference);
 });
 
 test("an order already used for one reference cannot unlock another", async () => {
@@ -148,7 +158,7 @@ test("an order already used for one reference cannot unlock another", async () =
   assert.equal(ok.status, 200);
   const reqB = await fresh402();
   const r = await retryWithProof(url, reqB.reference, pending.order.id);
-  assert.equal((r.body as PaymentRequired).error, "order_reused");
+  assert.equal((r.body as PaymentRequired).error, "order_not_found");
 });
 
 test("rejects an order with buyer approval but no capture", async () => {
@@ -183,7 +193,7 @@ test("rejects an expired reference", async () => {
   clock += 601_000;
   try {
     const r = await retryWithProof(url, req.reference, orderId);
-    assert.equal((r.body as PaymentRequired).error, "reference_expired");
+    assert.equal((r.body as PaymentRequired).error, legacy.expired);
   } finally {
     clock -= 601_000;
   }
@@ -261,12 +271,12 @@ test("a third party presenting someone else's order id cannot block the owner", 
       assert.equal(duplicate.status, 402, `attackerFirst=${attackerFirst}: duplicate proof got ${duplicate.status}`);
       assert.equal((duplicate.body as PaymentRequired).error, "reference_used");
 
-      assert.notEqual((v.body as PaymentRequired).error, "order_reused", `attackerFirst=${attackerFirst}`);
+      assert.notEqual((v.body as PaymentRequired).error, "order_not_found", `attackerFirst=${attackerFirst}`);
       assert.equal(v.status, 200, `attackerFirst=${attackerFirst}: victim got ${JSON.stringify(v.body)}`);
       assert.match(v.receipt ?? "", /^CAP-/);
 
       assert.equal(a.status, 402);
-      assert.equal((a.body as PaymentRequired).error, "reference_mismatch", `attackerFirst=${attackerFirst}`);
+      assert.equal((a.body as PaymentRequired).error, "order_not_found", `attackerFirst=${attackerFirst}`);
     } finally {
       gate.resolve();
       controlled.hold = null;
@@ -274,7 +284,7 @@ test("a third party presenting someone else's order id cannot block the owner", 
 
     // The order has now unlocked the victim's reference and cannot unlock anything else.
     const again = await retryWithProof(controlledUrl, attacker.reference, orderId);
-    assert.equal((again.body as PaymentRequired).error, "order_reused");
+    assert.equal((again.body as PaymentRequired).error, "order_not_found");
   }
 });
 

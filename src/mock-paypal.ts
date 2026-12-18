@@ -36,6 +36,7 @@ export const MOCK_CREDENTIALS = { clientId: "mock-client-id", clientSecret: "moc
 const TOKEN_TTL_SECONDS = 3600;
 
 export async function startMockPayPal(opts: MockPayPalOptions = {}): Promise<MockPayPal> {
+  if (process.env.NODE_ENV === "production") throw new Error("Mock provider disabled in production");
   const orders = new Map<string, MockOrder>();
   // token -> expiry (ms). Expired tokens are rejected and dropped.
   const tokens = new Map<string, number>();

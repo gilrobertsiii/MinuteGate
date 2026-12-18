@@ -1,7 +1,6 @@
 # MinuteGate HTTP 402 payment flow (spec 0.1, draft)
 
-This document describes the payment-request flow implemented by the code in this
-repository. Payments run against the PayPal sandbox only; no real money moves.
+This document covers the legacy PayPal sandbox resource only. See the [SDK 0.2 draft](docs/sdk-0.2.md) for merchant quotes and the [two-biller lab](docs/release-0.1.md) for local SQLite receipts. No real money moves.
 
 ## Roles
 
@@ -35,7 +34,7 @@ with a JSON body:
 | `amount` | Total to pay, decimal string with two places. |
 | `currency` | ISO 4217 code. |
 | `rate` | How the amount was priced: `unit` is `session` or `minute`, `price` is per unit, `quantity` is the number of units covered. `amount` = `price` x `quantity`. Per-minute figures in examples are illustrative. |
-| `reference` | Single-use payment reference issued and stored by the server. |
+| `reference` | Single-use payment reference issued and stored by the server. After a rejected retry it may be the reference the client already holds (see section 4). |
 | `expiresAt` | After this time the server no longer accepts the reference. |
 | `methods` | Accepted payment methods. Spec 0.1 defines only `paypal-sandbox`. |
 | `proofHeader` | Header name the client retries with. |
@@ -43,6 +42,10 @@ with a JSON body:
 
 The server keeps a record of each reference it issues: amount, currency, rate, expiry and
 whether it has been used.
+
+A request without a proof always gets a newly issued reference. A rejected retry gets the
+reference it named, with its original terms, when the rejection was about the order and that
+reference is still usable; otherwise it gets a newly issued one. Section 4 gives the rule.
 
 ## 2. Client pays through PayPal (sandbox)
 
@@ -72,21 +75,57 @@ client says an order exists or was captured. For each retry the server:
 
 1. Parses the header; rejects malformed values (`malformed_proof`).
 2. Looks up the reference in its own records; rejects unknown (`unknown_reference`), already
-   used (`reference_used`) or expired (`reference_expired`) references.
-3. Rejects an order id that already unlocked a resource (`order_reused`).
+   used (`reference_used`) or expired (`reference_expired`) references, a reference with
+   another check in flight (`reference_used`), and a reference that has spent its order
+   checks (`reference_used`, see `maxLookupsPerReference` in section 5).
+3. Rejects an order id that already unlocked a resource (`order_not_found`).
 4. Fetches the order from PayPal with its own credentials:
    `GET /v2/checkout/orders/{id}`. An order PayPal does not return is rejected
    (`order_not_found`); a PayPal outage gives `paypal_unavailable`.
 5. Requires exactly one purchase unit whose `custom_id` equals the reference in the header
-   (`reference_mismatch`).
+   (`order_not_found`).
 6. Requires order status `COMPLETED` with a capture in status `COMPLETED` (`not_captured`).
 7. Requires the purchase unit amount and the capture amount to equal the issued currency
    (`currency_mismatch`) and amount (`amount_mismatch`).
 8. On success, marks the reference and the order id as used and answers `200` with the
    resource. The PayPal capture id is returned in the `minutegate-receipt` header.
 
-A rejected retry gets a new `402` body with a fresh reference and an `error` code from the
-list above.
+Steps 3, 4 and 5 share one code on purpose. An order id that PayPal does not have, one that is
+tagged with another reference, and one that already unlocked another reference are all
+answered `order_not_found`, so a client cannot use the codes to learn whether someone else's
+order id exists. Steps 6 and 7 are reached only for an order tagged with the reference the
+client presented, so they describe the client's own order. Servers before this rule sent
+`order_reused` (step 3) and `reference_mismatch` (step 5); clients should treat any code they
+do not recognize as a rejection.
+
+Rejection codes:
+
+| Code | Kind | Meaning |
+| --- | --- | --- |
+| `malformed_proof` | reference | The proof header did not parse. |
+| `unknown_reference` | reference | The server has no record of the reference. |
+| `reference_expired` | reference | The reference is past `expiresAt`. |
+| `reference_used` | reference | The reference already unlocked a resource, has another check in flight, or has spent its order checks. |
+| `order_not_found` | order | The order cannot unlock this reference: PayPal does not have it, it is tagged with another reference, or it already unlocked another reference. |
+| `not_captured` | order | The order is not `COMPLETED` with a `COMPLETED` capture. |
+| `currency_mismatch` | order | The order or capture currency differs from the issued currency. |
+| `amount_mismatch` | order | The order or capture amount differs from the issued amount. |
+| `paypal_unavailable` | order | PayPal could not be reached, timed out, or answered with an error other than 404 or 400; the check does not count against the reference. |
+
+A rejected retry gets a `402` body with an `error` code from the table. Which reference it
+carries:
+
+- After `order_not_found`, `not_captured` or `paypal_unavailable`, the body repeats the
+  reference the proof named, with its
+  original `amount`, `currency`, `rate`, `expiresAt`, `methods` and `proofHeader`, when that
+  reference is still usable: issued by this server, not used, strictly before its
+  `expiresAt`, with order checks left under `maxLookupsPerReference`, and with no other check
+  in flight. The client can pay, capture or retry against it. `paypal_unavailable` does not
+  use up a check, so the reference stays usable across a PayPal outage.
+- Otherwise the body carries a newly issued reference. That covers any reference-level code,
+  `amount_mismatch` and `currency_mismatch` (the client's create-order request id is keyed on
+  the reference, so a corrected order needs a new one), and a reference that is no longer
+  usable, including one whose last order check was just spent.
 
 ## 5. Scope of 0.1
 
@@ -100,9 +139,46 @@ The example server keeps references in memory, so they reset when it restarts.
 Memory is bounded: an expired or used reference (and the order id that used it) is
 remembered for `retainSeconds` after it expires (default: the reference lifetime) so late
 retries still get `reference_expired` or `reference_used`, then it is dropped and reads as
-`unknown_reference`. At most `maxReferences` (default 10000) references are held; past that
-the oldest that are not mid-check are dropped first. Outbound PayPal calls time out after
+`unknown_reference`. At most `maxReferences` (default 10000) references are held.
+At capacity a request requiring a new reference returns 503 `reference_capacity`
+with Retry-After: 30. The in-process API throws ReferenceCapacityError.
+Existing proofs still work, including a buyer's first attempt. The per-client
+`clientIssueLimit` below keeps one client from filling the store. Sweeps run
+at most every 30 seconds by default during traffic. Outbound PayPal calls time out after
 `timeoutMs` (default 10000 ms) and surface as `paypal_unavailable`.
+
+The example server also limits PayPal lookups:
+
+- `maxLookupsPerReference` (default 3): order checks allowed for one reference. A check counts
+  whether PayPal answers it or the server answers `order_not_found` from its own records (an
+  order id it remembers as not found, or one that already unlocked a reference), so the
+  remaining budget does not depend on whether an order exists. Past that, proofs for the
+  reference get `reference_used` without a lookup. Lookups that end in `paypal_unavailable`
+  are not counted.
+- `notFoundTtlSeconds` (default 30, `0` disables) and `maxNotFoundEntries` (default 10000): an
+  order id that PayPal reported as not found (HTTP 404 or 400), or that PayPal returned tagged
+  with a reference other than the one presented, is refused with `order_not_found` without a
+  new lookup for this long. A proof naming the reference the order is tagged with is always
+  looked up, so a third party presenting someone else's order id cannot block its owner.
+  Orders that fail steps 6 or 7 are not remembered, so a payer can capture or fix the order
+  and retry.
+- `clientFailureLimit` (default `{ maxFailures: 60, windowSeconds: 60, maxClients: 10000 }`,
+  `false` disables): failed checks allowed per client per fixed window, keyed by the socket's
+  remote address. Failures that end in `paypal_unavailable` are not counted. A client at the
+  limit that sends a proof gets `429 Too Many Requests` with `Retry-After` and
+  `{"error":"too_many_requests"}`.
+- `clientIssueLimit` (default `{ maxReferences: 20, windowSeconds: 60, maxClients: 10000 }`,
+  `false` disables): new references issued per client per fixed window. Only a newly issued
+  reference counts; a `402` that repeats the proof's reference (section 4) does not. A client
+  at the limit whose request needs a new reference gets the same `429` with `Retry-After`.
+  With the defaults and a 15-minute reference lifetime, one client can hold at most 300 of the
+  10000 references.
+- Both limits key on the socket's remote address. The `X-Forwarded-For` header is used only
+  when the server is created with `trustForwardedFor: true`, and then only its last entry (the
+  one the trusted proxy added).
+
+The PayPal client refuses a plain-http base URL (such as the in-process mock) when
+`NODE_ENV=production`. The mock is exported from `minutegate/testing`; the 0.2 prerelease removes the deprecated main-entry aliases.
 
 ## Wire examples and parser behavior
 
@@ -110,6 +186,8 @@ All identifiers below are placeholders. Requests to the resource are GET request
 other methods or paths receive JSON `404` with `{"error":"not_found"}`.
 Every response from the example server has `content-type: application/json`.
 Unexpected server exceptions receive `500` with `{"error":"internal_error"}`.
+A client over the per-client failure limit (section 5) that sends a proof receives `429`
+with a `Retry-After` header and `{"error":"too_many_requests"}`.
 
 ### Request the resource
 
@@ -119,7 +197,8 @@ Host: localhost:3000
 ```
 
 The response is `HTTP/1.1 402 Payment Required`, with the JSON body in section 1.
-The reference lifetime defaults to 900 seconds. Each response issues a new reference.
+The reference lifetime defaults to 900 seconds. Each request without a proof issues a new
+reference.
 `requestResource` casts the JSON to `PaymentRequired`; it does not validate the shape
 at runtime. A non-402 response returns `required: null`.
 
@@ -189,10 +268,12 @@ minutegate-receipt: EXAMPLE-CAPTURE-001
 ```
 
 `retryWithProof` returns the status, decoded body (null on JSON parse failure), and
-receipt header (null when absent). It does not automatically pay for a new reference.
-A rejected retry gets the full section 1 body with a fresh reference and the applicable
-`error`, without a receipt header. The server rejects expiry strictly after the
-stored timestamp; the client rejects at the timestamp too.
+receipt header (null when absent). It does not automatically pay for the reference in the
+body. A rejected retry gets the full section 1 body with the applicable `error`, without a
+receipt header; the body carries the same reference or a new one under the rule in
+section 4, so a client should compare `reference` with the one it holds before creating
+another order. The server rejects expiry strictly after the stored timestamp; the client
+rejects at the timestamp too, and the server offers a reference again only before it.
 
 ### Proof grammar as implemented
 

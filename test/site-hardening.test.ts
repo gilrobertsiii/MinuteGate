@@ -1,5 +1,5 @@
-// MG-26 / MG-22: static site hardening. Reads site/ from disk only: checks the
-// Vercel security headers, robots.txt, sitemap.xml and the responsive images.
+// MG-26: static site hardening. Reads site/ from disk only: checks the
+// Vercel security headers, robots.txt, sitemap.xml and that referenced images exist.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";

@@ -33,6 +33,9 @@ export interface ServiceOptions {
   reconcileBaseMs?: number;
   // Unresolved after this many checks: the attempt moves to operator review.
   maxReconcileRetries?: number;
+  // MG-49 rollback switch: while true, no new quote, attempt or provider
+  // start. Verification, reconciliation, events, delivery and refunds go on.
+  paused?: () => boolean | Promise<boolean>;
 }
 // Resolve the session using trusted application code, never the checkout body.
 export async function merchantService(
@@ -47,7 +50,11 @@ export async function merchantService(
     maxAttempts = 20,
     reconcileBaseMs = 5000,
     maxReconcileRetries = 6,
+    paused = () => false,
   } = options;
+  const open = async () => {
+    if (await paused()) throw new Error("New payments paused");
+  };
   if (
     [providerTimeoutMs, maxAttempts, reconcileBaseMs, maxReconcileRetries].some(
       (n) => !Number.isSafeInteger(n) || n <= 0,
@@ -228,7 +235,8 @@ export async function merchantService(
       if (!stored) throw new Error("Unknown quote");
       return registry.run(op, stored, method, reference);
     },
-    issue(input: Terms, key: string) {
+    async issue(input: Terms, key: string) {
+      await open();
       const terms = readTerms(input);
       const q = readQuote({
         ...terms,
@@ -243,7 +251,8 @@ export async function merchantService(
     },
     get: (id: string) => store.get(tenant, identifier(id)),
     // Claim one logical attempt and its provider start key before any I/O.
-    begin(quoteId: string, method: string, requestKey: string) {
+    async begin(quoteId: string, method: string, requestKey: string) {
+      await open();
       return store.begin(tenant, {
         quoteId: identifier(quoteId),
         method: identifier(method),
@@ -254,8 +263,13 @@ export async function merchantService(
       });
     },
     attempt: (id: string) => store.attempt(tenant, identifier(id)),
-    initiate: (attemptId: string) =>
-      advance(attemptId, "initiate", (startKey) => startKey),
+    initiate: async (attemptId: string) => {
+      await open();
+      return advance(attemptId, "initiate", (startKey) => startKey);
+    },
+    // MG-49: redacted operator metrics and a scoped checkout trace.
+    metrics: () => store.metrics(tenant, Date.now()),
+    trace: (by: { quoteId?: string; resourceId?: string }) => store.trace(tenant, by),
     verify: (attemptId: string, proof: string) =>
       advance(attemptId, "verify", () => proof),
     reconcile: (attemptId: string) =>

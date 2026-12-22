@@ -1,7 +1,8 @@
+import { createHmac, timingSafeEqual } from "node:crypto";
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { isProduction } from "../env.js";
 import { select, type Quote } from "./core.js";
-import { type Adapter, type Result } from "./adapters.js";
+import { type Adapter, type ProviderEvent, type Result } from "./adapters.js";
 
 // MG-44: a deterministic, file-backed test provider. It models a provider with
 // idempotency keys: `initiate` charges at most once per start key, `lookup`
@@ -27,6 +28,14 @@ export interface LedgerOptions {
   behaviour?: (quote: Quote) => "settle" | "pending" | "lose-response";
   // Test hook run right after a charge is written, before the response.
   afterCharge?: () => void;
+  // MG-47: accept HMAC-SHA256 signed events (see signLedgerEvent).
+  eventSecret?: string;
+}
+// Sign a simulated provider event the way ledgerProvider checks it.
+export function signLedgerEvent(secret: string, event: ProviderEvent) {
+  const payload = JSON.stringify(event);
+  const signature = createHmac("sha256", secret).update(payload).digest("hex");
+  return { payload, signature };
 }
 export function readLedger(file: string): LedgerEntry[] {
   if (!existsSync(file)) return [];
@@ -37,7 +46,13 @@ export function readLedger(file: string): LedgerEntry[] {
 }
 export function ledgerProvider(options: LedgerOptions): Adapter {
   if (isProduction()) throw new Error("Test providers disabled in production");
-  const { method, file, behaviour = () => "settle", afterCharge } = options;
+  const {
+    method,
+    file,
+    behaviour = () => "settle",
+    afterCharge,
+    eventSecret,
+  } = options;
   const find = (startKey: string) =>
     readLedger(file).find((e) => e.startKey === startKey);
   // Claim a start key exactly once across processes, as a provider's
@@ -66,8 +81,22 @@ export function ledgerProvider(options: LedgerOptions): Adapter {
     transactionId: e.transactionId,
     settledAtMs: e.settledAtMs,
   });
+  const events: Adapter["events"] = eventSecret
+    ? {
+        async authenticate(payload, signature) {
+          const expected = Buffer.from(
+            createHmac("sha256", eventSecret).update(payload).digest("hex"),
+          );
+          const given = Buffer.from(String(signature));
+          if (given.length !== expected.length || !timingSafeEqual(given, expected))
+            return null;
+          return JSON.parse(payload) as ProviderEvent;
+        },
+      }
+    : undefined;
   return {
     method,
+    ...(events ? { events } : {}),
     actions: {
       async initiate(quote, startKey) {
         const prior = find(startKey);

@@ -63,15 +63,20 @@ The proposed PaymentService interface separates these operations:
 4. reconcile(attemptId) retrieves the original provider outcome. An open
    attempt blocks any new collection on the quote. Late and conflicting
    evidence is retained, and a second settlement opens a compensation case.
-5. receipt(quoteId) retrieves the winning receipt. Delivery separately moves
-   from pending to delivered or lost. The merchant confirms inventory.
+5. receipt(quoteId) retrieves the winning receipt. Its delivery event moves
+   from pending to delivered or lost through deliveries() and acknowledge(),
+   and status() reports paid and delivered separately. The merchant confirms
+   inventory. Signed provider events arrive through ingest(), and
+   reconcileDue() checks open attempts with bounded backoff (MG-47/48, see
+   docs/mg-47-48-events-outbox.md).
 6. refund(input, key) will support authorized partial or full returns, with
    pending, confirmed, manual or failed outcomes.
 
 Quote issuance, retrieval, retention and test adapter dispatch shipped in
 Sprint 2. MG-41 adds durable attempt claims, scoped transaction uniqueness and
-settlement evidence (see docs/mg-41-attempts.md). Actual adapters, signed
-events, outbox and refunds are MG-42/43/45/46/47/48/51. Dispatch is a low-level contract test facility,
+settlement evidence (see docs/mg-41-attempts.md). MG-47 and MG-48 add signed
+provider events, the reconciliation worker and the receipt outbox. Actual
+adapters and refunds are MG-42/43/45/46/51. Dispatch is a low-level contract test facility,
 not an exactly-once collection mechanism. Only use synthetic, side-effect-free
 test actions until the durable orchestration exists.
 

@@ -517,6 +517,9 @@ export function lightningAdapter(options: LightningOptions): LightningAdapter {
     async challenge(startKey) {
       const r = await book.get(identifier(startKey));
       if (!r || r === "void" || r.expiresAtMs <= Date.now()) return null;
+      // MG-8 gate 8c: a withdrawn or paid invoice is never shown again.
+      if (r.source === "node" && (await node!.lookupInvoice(r.paymentHash))?.state !== "open")
+        return null;
       const token = tokenFor(r);
       return {
         header: `L402 macaroon="${token}", invoice="${r.bolt11}"`,

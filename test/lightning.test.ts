@@ -195,21 +195,7 @@ test("proof checks reject wrong token, checkout, hash, amount, network and payee
   await svc.initiate(a2.id);
   const c1 = (await ln.challenge(a1.startKey))!;
   const c2 = (await ln.challenge(a2.startKey))!;
-  const p1 = node.pay(c1.invoice);
-  const problem = async (q: Quote, proof: string) => {
-    const r = await ln.checkProof(q, proof);
-    return r.ok ? "ok" : r.problem;
-  };
-  assert.equal(await problem(q1, c1.token + ":" + p1), "ok");
-  assert.equal(await problem(q1, "garbage"), "format");
-  assert.equal(await problem(q1, c1.token + ":" + p1.toUpperCase()), "format");
-  assert.equal(await problem(q1, "a".repeat(2049)), "format");
-  // Altered claims or another secret: the token's signature fails.
-  const [body, mac] = c1.token.split(".");
-  const claims = JSON.parse(Buffer.from(body, "base64url").toString());
-  const forged =
-    Buffer.from(JSON.stringify({ ...claims, m: "1000" })).toString("base64url") + "." + mac;
-  assert.equal(await problem(q1, forged + ":" + p1), "token");
+  // Tokens from other signers and records, taken while the invoice is open.
   const other = lightningAdapter({
     network: "regtest",
     secret: "another-secret-another-secret-0000",
@@ -218,16 +204,7 @@ test("proof checks reject wrong token, checkout, hash, amount, network and payee
     node,
     book,
   });
-  assert.equal(await problem(q1, (await other.challenge(a1.startKey))!.token + ":" + p1), "token");
-  // Another checkout's token, and the right token with the wrong preimage.
-  assert.equal(await problem(q1, c2.token + ":" + p1), "checkout");
-  assert.equal(await problem(q1, c1.token + ":" + randomBytes(32).toString("hex")), "hash");
-  // The frozen offer changed under the token: network and payee.
-  const moved = readQuote({ ...q1, offers: [{ ...q1.offers[0], network: "testnet" }] });
-  assert.equal(await problem(moved, c1.token + ":" + p1), "network");
-  const payee = readQuote({ ...q1, offers: [{ ...q1.offers[0], payeeRef: "host-8-ln" }] });
-  assert.equal(await problem(payee, c1.token + ":" + p1), "payee");
-  // A record whose amount no longer matches the frozen price.
+  const otherToken = (await other.challenge(a1.startKey))!.token;
   const r1 = (await book.get(a1.startKey)) as Exclude<
     Awaited<ReturnType<InvoiceBook["get"]>>,
     "void" | null
@@ -244,8 +221,35 @@ test("proof checks reject wrong token, checkout, hash, amount, network and payee
     node,
     book: skewed,
   });
+  const pricedToken = (await priced.challenge(a1.startKey))!.token;
+  const p1 = node.pay(c1.invoice);
+  // A paid invoice is never offered again (MG-8 gate 8c).
+  assert.equal(await ln.challenge(a1.startKey), null);
+  const problem = async (q: Quote, proof: string) => {
+    const r = await ln.checkProof(q, proof);
+    return r.ok ? "ok" : r.problem;
+  };
   assert.equal(await problem(q1, c1.token + ":" + p1), "ok");
-  assert.equal(await problem(q1, (await priced.challenge(a1.startKey))!.token + ":" + p1), "amount");
+  assert.equal(await problem(q1, "garbage"), "format");
+  assert.equal(await problem(q1, c1.token + ":" + p1.toUpperCase()), "format");
+  assert.equal(await problem(q1, "a".repeat(2049)), "format");
+  // Altered claims or another secret: the token's signature fails.
+  const [body, mac] = c1.token.split(".");
+  const claims = JSON.parse(Buffer.from(body, "base64url").toString());
+  const forged =
+    Buffer.from(JSON.stringify({ ...claims, m: "1000" })).toString("base64url") + "." + mac;
+  assert.equal(await problem(q1, forged + ":" + p1), "token");
+  assert.equal(await problem(q1, otherToken + ":" + p1), "token");
+  // Another checkout's token, and the right token with the wrong preimage.
+  assert.equal(await problem(q1, c2.token + ":" + p1), "checkout");
+  assert.equal(await problem(q1, c1.token + ":" + randomBytes(32).toString("hex")), "hash");
+  // The frozen offer changed under the token: network and payee.
+  const moved = readQuote({ ...q1, offers: [{ ...q1.offers[0], network: "testnet" }] });
+  assert.equal(await problem(moved, c1.token + ":" + p1), "network");
+  const payee = readQuote({ ...q1, offers: [{ ...q1.offers[0], payeeRef: "host-8-ln" }] });
+  assert.equal(await problem(payee, c1.token + ":" + p1), "payee");
+  // A record whose amount no longer matches the frozen price.
+  assert.equal(await problem(q1, pricedToken + ":" + p1), "amount");
   // A bad proof never resolves the attempt: the invoice can still be paid.
   assert.equal((await svc.verify(a1.id, c2.token + ":" + p1)).state, "pending");
   assert.equal((await svc.verify(a1.id, c1.token + ":" + p1)).state, "settled");

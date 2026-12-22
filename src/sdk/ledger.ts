@@ -1,7 +1,7 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { isProduction } from "../env.js";
-import { select, type Quote } from "./core.js";
+import { identifier, select, type Quote } from "./core.js";
 import { type Adapter, type ProviderEvent, type Result } from "./adapters.js";
 
 // MG-44: a deterministic, file-backed test provider. It models a provider with
@@ -62,6 +62,8 @@ export function ledgerProvider(options: LedgerOptions): Adapter {
   // Claim a start key exactly once across processes, as a provider's
   // idempotency store would. The loser waits for the winner's entry.
   async function claim(startKey: string, entry: LedgerEntry) {
+    // The key becomes part of a file name: allow identifiers only.
+    identifier(startKey);
     try {
       writeFileSync(file + "." + startKey, "", { flag: "wx" });
     } catch (e) {

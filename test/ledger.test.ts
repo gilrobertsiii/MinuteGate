@@ -67,6 +67,12 @@ test("concurrent initiates on one key from separate processes charge once", asyn
   assert.deepEqual(outputs, Array(6).fill("settled"));
   assert.equal(charges(file), 1);
 });
+test("a start key that is not an identifier is refused before it touches the file system", async (t) => {
+  const file = setup(t);
+  const p = ledgerProvider({ method: "sim", file }).actions;
+  await assert.rejects(p.initiate!(quote, "../escape"), /Invalid identifier/);
+  await assert.rejects(p.lookup!(quote, "a/b"), /Invalid identifier/);
+});
 test("a pending payment stays pending on lookup and settles once paid", async (t) => {
   const file = setup(t);
   const asking = ledgerProvider({ method: "sim", file, behaviour: () => "pending" }).actions;

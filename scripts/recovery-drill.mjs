@@ -82,6 +82,8 @@ const terms = (biller, resourceId, expiresAtMs = deadline) => ({
 // One worker process: approve and pay a resource, optionally crashing.
 async function worker(ctx) {
   deadline = ctx.deadline;
+  // The connection string comes from the environment, never from argv.
+  ctx.postgres = process.env.MG_TEST_POSTGRES;
   const crash = () => process.exit(137);
   const { store, close } = await openStore(ctx, false);
   const svc = await service(ctx, ctx.biller, store, {
@@ -99,7 +101,8 @@ async function worker(ctx) {
 }
 function runWorker(ctx) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [self, "--worker", JSON.stringify(ctx)], {
+    const { postgres: _secret, ...args } = ctx;
+    const child = spawn(process.execPath, [self, "--worker", JSON.stringify(args)], {
       stdio: ["ignore", "inherit", "inherit"],
     });
     child.on("error", reject);

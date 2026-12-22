@@ -5,6 +5,7 @@
 import { createServer, type Server } from "node:http";
 import { randomBytes } from "node:crypto";
 import type { AddressInfo } from "node:net";
+import { isProduction } from "./env.js";
 import type { Order } from "./paypal.js";
 
 interface MockOrder {
@@ -36,6 +37,7 @@ export const MOCK_CREDENTIALS = { clientId: "mock-client-id", clientSecret: "moc
 const TOKEN_TTL_SECONDS = 3600;
 
 export async function startMockPayPal(opts: MockPayPalOptions = {}): Promise<MockPayPal> {
+  if (isProduction()) throw new Error("Mock provider disabled in production");
   const orders = new Map<string, MockOrder>();
   // token -> expiry (ms). Expired tokens are rejected and dropped.
   const tokens = new Map<string, number>();

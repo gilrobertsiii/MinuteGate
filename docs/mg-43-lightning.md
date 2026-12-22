@@ -52,6 +52,16 @@ An invalid proof never resolves the attempt. `verify` answers `pending`,
 because the invoice may still be paid. Only reconciliation by start key
 declines an attempt, after the invoice expires.
 
+A settlement from this adapter names the start key it was paid for. A valid
+proof from an earlier attempt on the same quote never settles the current
+attempt, whose own invoice may still be payable: the SDK leaves the current
+attempt as it is (`Settlement.startKey`, checked in `advance`).
+
+Two starts for the same key can race and read different rates. If a start
+fails after another one stored the key's invoice, the attempt stays
+`pending` on that invoice. If no invoice was stored, the start cancels
+anything it left open at the node before it answers.
+
 ## Conversion
 
 - **Rate:** `rate()` returns `{source, centsPerBtc, atMs}`. A rate older than
@@ -71,7 +81,9 @@ declines an attempt, after the invoice expires.
 - **`{kind: "address", address, pubkey}`:** a host's Lightning Address
   (LUD-16), pinned to the node key that must sign its invoices. The callback
   must stay on the address's own host. Requests use `redirect: "error"`, no
-  credentials and a timeout. The host's invoice cannot be looked up. Under D3
+  credentials and a timeout. The host's invoice cannot be looked up, so a
+  valid preimage that `verify` saw is recorded in the invoice book, and a
+  reconciliation after a lost `verify` answer still settles it. Under D3
   (Gil, Dec 21), a payment with no preimage by the invoice's expiry counts as
   unpaid, and the attempt is declined. A payer who did pay goes to support,
   which can confirm their preimage with `checkProof` even after expiry. There

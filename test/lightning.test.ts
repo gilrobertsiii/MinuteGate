@@ -507,3 +507,206 @@ test("a restarted worker shares invoices through the file book", async (t) => {
   assert.deepEqual(await after.actions.lookup!(q, "mgk_voided"), { status: "declined" });
   assert.deepEqual(await before.actions.initiate!(q, "mgk_voided"), { status: "declined" });
 });
+
+// Vercel Agent Review on PR #22.
+test("a start that loses a race at another rate keeps the attempt pending; a refused invoice is cancelled", async (t) => {
+  const real = simulatedLightningNode();
+  let cents = 654321000;
+  const inner = memoryInvoiceBook();
+  let stale = false;
+  const book: InvoiceBook = {
+    ...inner,
+    // The second start read the book before the first one stored its invoice.
+    get: async (k) => {
+      if (stale) {
+        stale = false;
+        return null;
+      }
+      return inner.get(k);
+    },
+  };
+  const { ln, quote } = await setup(
+    t,
+    { book, rate: async () => ({ source: "fixed-test-rate", centsPerBtc: cents, atMs: Date.now() }) },
+    real,
+  );
+  const q = await quote();
+  assert.deepEqual(await ln.actions.initiate!(q, "mgk_two"), { status: "pending" });
+  const first = (await ln.challenge("mgk_two"))!;
+  cents *= 2; // about 420 sats instead of 841
+  stale = true;
+  // The node hands back the first invoice (same hash, first rate's amount).
+  assert.deepEqual(await ln.actions.initiate!(q, "mgk_two"), { status: "pending" });
+  assert.equal(real.invoices(), 1);
+  const again = (await ln.challenge("mgk_two"))!;
+  assert.equal(again.invoice, first.invoice);
+  assert.equal((await real.lookupInvoice(first.paymentHash))?.state, "open");
+
+  // With no competing start, an invoice that fails the checks is cancelled
+  // at the node before the attempt is refused.
+  const node: LightningNode = {
+    network: "regtest",
+    pubkey: real.pubkey,
+    addInvoice: async (i) => {
+      await real.addInvoice(i);
+      return {
+        bolt11: encodeInvoice(
+          {
+            network: "regtest",
+            amountMsat: i.amountMsat - 1000n,
+            timestampSec: Math.floor(Date.now() / 1000),
+            expirySec: i.expirySec,
+            paymentHash: sha(i.preimage),
+            descriptionHash: i.descriptionHash.toString("hex"),
+            payee: real.pubkey,
+          },
+          real.privateKey,
+        ),
+      };
+    },
+    lookupInvoice: (h) => real.lookupInvoice(h),
+    cancelInvoice: (h) => real.cancelInvoice(h),
+  };
+  const bad = await setup(t, {}, node);
+  const bq = await bad.quote();
+  assert.deepEqual(await bad.ln.actions.initiate!(bq, "mgk_bad"), { status: "rejected" });
+  const crypto = await import("node:crypto");
+  const hash = sha(
+    crypto
+      .createHmac(
+        "sha256",
+        crypto.createHmac("sha256", SECRET).update("minutegate-ln|preimage").digest(),
+      )
+      .update("mgk_bad")
+      .digest(),
+  );
+  assert.equal((await real.lookupInvoice(hash))?.state, "canceled");
+
+  // A lookup that voids the key while a failing start waits: declined, and
+  // the invoice the start made is cancelled.
+  let release!: () => void;
+  const gate = new Promise<void>((ok) => (release = ok));
+  const slow: LightningNode = {
+    ...node,
+    addInvoice: async (i) => {
+      const r = await node.addInvoice(i);
+      await gate;
+      return r;
+    },
+  };
+  const late = await setup(t, {}, slow);
+  const vq = await late.quote();
+  const start = late.ln.actions.initiate!(vq, "mgk_void");
+  await new Promise((ok) => setTimeout(ok, 20));
+  assert.deepEqual(await late.ln.actions.lookup!(vq, "mgk_void"), { status: "declined" });
+  release();
+  assert.deepEqual(await start, { status: "declined" });
+  const vhash = sha(
+    crypto
+      .createHmac(
+        "sha256",
+        crypto.createHmac("sha256", SECRET).update("minutegate-ln|preimage").digest(),
+      )
+      .update("mgk_void")
+      .digest(),
+  );
+  assert.equal((await real.lookupInvoice(vhash))?.state, "canceled");
+
+  // A node error with no competing start leaves the outcome unknown.
+  const down: LightningNode = {
+    ...node,
+    addInvoice: async () => {
+      throw new Error("node down");
+    },
+  };
+  const off = await setup(t, {}, down);
+  const oq = await off.quote();
+  assert.deepEqual(await off.ln.actions.initiate!(oq, "mgk_down"), { status: "unavailable" });
+});
+
+test("Lightning Address: a lost verify answer still settles on reconcile; another attempt's proof never settles this one", async (t) => {
+  let skew = 0;
+  t.mock.method(Date, "now", () => realNow.call(Date) + skew);
+  const host = simulatedLightningNode();
+  const metadata = JSON.stringify([["text/plain", "Parking at host 7"]]);
+  t.mock.method(globalThis, "fetch", async (input: URL) => {
+    const url = new URL(input);
+    if (url.pathname === "/.well-known/lnurlp/host7")
+      return Response.json({
+        tag: "payRequest",
+        callback: "https://pay.host.example/cb/host7",
+        minSendable: 1000,
+        maxSendable: 100000000000,
+        metadata,
+      });
+    if (url.pathname === "/cb/host7")
+      return Response.json({
+        pr: host.hostInvoice({
+          amountMsat: BigInt(url.searchParams.get("amount")!),
+          expirySec: 600,
+          descriptionHash: createHash("sha256").update(metadata).digest(),
+        }),
+      });
+    return new Response("not found", { status: 404 });
+  });
+  const { ln, svc, quote } = await setup(t, {
+    node: undefined,
+    payees: {
+      "host-7-ln": { kind: "address", address: "host7@pay.host.example", pubkey: host.pubkey },
+    },
+  });
+
+  // The adapter saw a valid preimage, but the answer never reached the store.
+  const lq = await quote();
+  const lost = (await svc.begin(lq.quoteId, "lightning", "lost-1")).attempt;
+  await svc.initiate(lost.id);
+  const lch = (await ln.challenge(lost.startKey))!;
+  const lproof = lch.token + ":" + host.pay(lch.invoice);
+  assert.equal((await ln.actions.verify!(lq, lproof)).status, "settled");
+  assert.equal(await svc.receipt(lq.quoteId), null);
+  skew = lch.expiresAtMs - realNow.call(Date) + 1000;
+  const found = await svc.reconcile(lost.id);
+  assert.equal(found.state, "settled");
+  assert.equal(found.receipt!.transactionId, decodeInvoice(lch.invoice).paymentHash);
+  assert.ok(found.receipt!.settledAtMs < lch.expiresAtMs);
+  skew = 0;
+
+  // Attempt A is declined (no preimage by expiry); attempt B opens on the
+  // same quote. A's delayed proof sent against B leaves B open and unpaid.
+  const q = await quote(60 * 60000);
+  const a = (await svc.begin(q.quoteId, "lightning", "old-1")).attempt;
+  await svc.initiate(a.id);
+  const ach = (await ln.challenge(a.startKey))!;
+  const aPreimage = host.pay(ach.invoice);
+  skew = ach.expiresAtMs - realNow.call(Date) + 1000;
+  assert.equal((await svc.reconcile(a.id)).state, "declined");
+  const b = (await svc.begin(q.quoteId, "lightning", "new-1")).attempt;
+  assert.equal((await svc.initiate(b.id)).state, "pending");
+  const late = await svc.verify(b.id, ach.token + ":" + aPreimage);
+  assert.equal(late.state, "pending");
+  assert.equal(late.receipt, null);
+  assert.equal(await svc.receipt(q.quoteId), null);
+  assert.ok(await ln.challenge(b.startKey));
+  // B's own proof still settles B.
+  const bch = (await ln.challenge(b.startKey))!;
+  const own = await svc.verify(b.id, bch.token + ":" + host.pay(bch.invoice));
+  assert.equal(own.state, "settled");
+  assert.equal(own.receipt!.transactionId, decodeInvoice(bch.invoice).paymentHash);
+});
+
+test("both invoice books remember when a preimage was first seen", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "mg-ln-paid-"));
+  t.after(() => rmSync(dir, { recursive: true }));
+  for (const [name, make] of [
+    ["memory", () => memoryInvoiceBook()],
+    ["file", () => fileInvoiceBook(join(dir, "book"))],
+  ] as const) {
+    const book = make();
+    assert.equal(await book.paidAt("mgk_p"), null, name);
+    assert.equal(await book.paid("mgk_p", 1000), 1000, name);
+    assert.equal(await book.paid("mgk_p", 2000), 1000, name);
+    assert.equal(await book.paidAt("mgk_p"), 1000, name);
+  }
+  // A second process sees the same answer.
+  assert.equal(await fileInvoiceBook(join(dir, "book")).paidAt("mgk_p"), 1000);
+});

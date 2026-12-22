@@ -76,6 +76,8 @@ export interface InvoiceBook {
   void(startKey: string): Promise<Entry>;
   // Record the first time a valid preimage was seen; return that time.
   paid(startKey: string, atMs: number): Promise<number>;
+  // When a valid preimage was first seen for this key, or null.
+  paidAt(startKey: string): Promise<number | null>;
 }
 export function memoryInvoiceBook(): InvoiceBook {
   const rows = new Map<string, Entry>();
@@ -92,6 +94,7 @@ export function memoryInvoiceBook(): InvoiceBook {
       if (!paid.has(k)) paid.set(k, atMs);
       return paid.get(k)!;
     },
+    paidAt: async (k) => paid.get(k) ?? null,
   };
 }
 // One file per start key, created exclusively, so separate processes (a
@@ -126,6 +129,10 @@ export function fileInvoiceBook(dir: string): InvoiceBook {
     put: async (r) => parse(create(path(r.startKey, ".json"), JSON.stringify(r))),
     void: async (k) => parse(create(path(k, ".json"), "void")),
     paid: async (k, atMs) => Number(create(path(k, ".paid"), String(atMs))),
+    async paidAt(k) {
+      const body = read(path(k, ".paid"));
+      return body === null ? null : Number(body);
+    },
   };
 }
 export interface LightningOptions {
@@ -323,6 +330,7 @@ export function lightningAdapter(options: LightningOptions): LightningAdapter {
     currency: "USD",
     transactionId: r.paymentHash,
     settledAtMs: atMs,
+    startKey: r.startKey,
   });
   async function checkProof(quote: Quote, proof: string): Promise<ProofCheck> {
     const fail = (problem: ProofProblem): ProofCheck => ({ ok: false, problem });
@@ -425,6 +433,17 @@ export function lightningAdapter(options: LightningOptions): LightningAdapter {
         let descriptionHash: string;
         let pubkey: string;
         let paymentHash: string | undefined;
+        // A concurrent start for the same key may have stored its invoice
+        // while this one failed (for example at another rate). Its invoice is
+        // the attempt's, so the attempt stays pending and nothing falls back.
+        // Otherwise cancel anything this start left payable at the node.
+        // A lookup that voided the key meanwhile wins: decline.
+        const refuse = async (status: "rejected" | "unavailable") => {
+          const now = await book.get(startKey);
+          if (now && now !== "void") return { status: "pending" as const };
+          if (paymentHash) await node!.cancelInvoice(paymentHash).catch(() => {});
+          return now === "void" ? { status: "declined" as const } : { status };
+        };
         if (payee.kind === "node") {
           const preimage = createHmac("sha256", preimageKey).update(startKey).digest();
           paymentHash = sha256(preimage).toString("hex");
@@ -432,27 +451,35 @@ export function lightningAdapter(options: LightningOptions): LightningAdapter {
             `minutegate:${quote.billerId}:${quote.quoteId}:${startKey}`,
           ).toString("hex");
           pubkey = node!.pubkey;
-          ({ bolt11 } = await node!.addInvoice({
-            preimage,
-            amountMsat: msat,
-            expirySec,
-            descriptionHash: Buffer.from(descriptionHash, "hex"),
-          }));
+          try {
+            ({ bolt11 } = await node!.addInvoice({
+              preimage,
+              amountMsat: msat,
+              expirySec,
+              descriptionHash: Buffer.from(descriptionHash, "hex"),
+            }));
+          } catch {
+            return refuse("unavailable");
+          }
         } else {
           pubkey = payee.pubkey;
-          ({ bolt11, descriptionHash } = await fromAddress(payee, msat));
+          try {
+            ({ bolt11, descriptionHash } = await fromAddress(payee, msat));
+          } catch {
+            return refuse("unavailable");
+          }
         }
         let inv: Invoice;
         try {
           inv = decodeInvoice(bolt11);
         } catch {
-          return { status: "rejected" };
+          return refuse("rejected");
         }
         if (
           !matches(inv, { msat, pubkey, descriptionHash, holdMs, paymentHash }) ||
           inv.expiresAtMs <= Date.now() + minInvoiceSec * 1000
         )
-          return { status: "rejected" };
+          return refuse("rejected");
         const record: InvoiceRecord = {
           startKey,
           quoteId: quote.quoteId,
@@ -509,8 +536,12 @@ export function lightningAdapter(options: LightningOptions): LightningAdapter {
             ? { status: "pending" }
             : { status: "declined" };
         }
-        // A host's invoice cannot be looked up. D3: with no preimage by
-        // expiry the payment counts as unpaid; a payer who paid goes to support.
+        // A host's invoice cannot be looked up, but a valid preimage seen by
+        // verify is recorded: a lost verify answer still settles here. D3:
+        // with no preimage by expiry the payment counts as unpaid; a payer
+        // who paid goes to support.
+        const seen = await book.paidAt(r.startKey);
+        if (seen !== null) return settlement(quote, r, seen);
         return Date.now() < r.expiresAtMs ? { status: "pending" } : { status: "declined" };
       },
     },

@@ -335,6 +335,22 @@ for (const engine of ["sqlite", "postgres"] as const) {
         "reversed",
       ]);
 
+      // Upgrade: attempts claimed before step 4 have no start key row or
+      // schedule. Their signed events are still accepted, and the worker
+      // still reconciles them (Vercel Agent Review on PR #21).
+      const q7 = await restarted.issue(terms("legacy-key"), "legacy-key");
+      const t7 = (await restarted.begin(q7.quoteId, "sim", "legacy-key")).attempt;
+      const q8 = await restarted.issue(terms("legacy-due"), "legacy-due");
+      const t8 = (await restarted.begin(q8.quoteId, "sim", "legacy-due")).attempt;
+      const forget = async (id: string) => {
+        await rows("DELETE FROM mg_attempt_keys WHERE tenant=? AND attempt_id=?", [tenant, id]);
+        await rows("DELETE FROM mg_schedules WHERE tenant=? AND attempt_id=?", [tenant, id]);
+      };
+      await forget(t7.id);
+      assert.equal((await sendTo(event(t7.startKey, q7))).state, "settled");
+      await forget(t8.id);
+      assert.ok((await restarted.reconcileDue(50)).some((r) => r.attemptId === t8.id));
+
       // Every receipt has exactly one delivery event.
       const orphan = await rows(
         `SELECT r.id FROM mg_receipts r LEFT JOIN mg_notifications n

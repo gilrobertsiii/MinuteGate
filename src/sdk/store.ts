@@ -331,10 +331,14 @@ export function createStore(tx: Transaction): Store {
     },
     attemptByStartKey(tenant, startKey) {
       return tx(tenant, async (query) => {
-        const [row] = await query(
-          "SELECT attempt_id FROM mg_attempt_keys WHERE tenant=? AND start_key=?",
-          [tenant, identifier(startKey)],
-        );
+        const find = () =>
+          query("SELECT attempt_id FROM mg_attempt_keys WHERE tenant=? AND start_key=?", [
+            tenant,
+            identifier(startKey),
+          ]);
+        let [row] = await find();
+        // Attempts claimed before migration step 4 have no key row yet.
+        if (!row && (await backfillAttempts(query, tenant))) [row] = await find();
         return row ? loadAttempt(query, tenant, String(row.attempt_id)) : null;
       });
     },
@@ -371,8 +375,9 @@ export function createStore(tx: Transaction): Store {
       });
     },
     due(tenant, nowMs, limit) {
-      return tx(tenant, async (query) =>
-        (
+      return tx(tenant, async (query) => {
+        await backfillAttempts(query, tenant);
+        return (
           await query(
             `SELECT s.attempt_id AS id FROM mg_schedules s JOIN mg_attempts a
             ON a.tenant=s.tenant AND a.id=s.attempt_id
@@ -380,8 +385,8 @@ export function createStore(tx: Transaction): Store {
             ORDER BY s.next_ms LIMIT ?`,
             [tenant, nowMs, limit],
           )
-        ).map((r) => String(r.id)),
-      );
+        ).map((r) => String(r.id));
+      });
     },
     reschedule(tenant, attemptId, nowMs, policy) {
       return tx(tenant, async (query) => {
@@ -474,6 +479,41 @@ const dueList = openStates
   .filter((s) => s !== "review")
   .map((s) => "'" + s + "'")
   .join(",");
+// Upgrade from MG-41/MG-44 data: attempts claimed before migration step 4
+// get their start key row, and open ones a reconcile schedule due now.
+// Returns how many rows it added; a bounded batch per call.
+async function backfillAttempts(query: Query, tenant: string) {
+  let added = 0;
+  const missingKeys = await query(
+    `SELECT a.id, a.body FROM mg_attempts a LEFT JOIN mg_attempt_keys k
+    ON k.tenant=a.tenant AND k.attempt_id=a.id
+    WHERE a.tenant=? AND k.attempt_id IS NULL LIMIT 500`,
+    [tenant],
+  );
+  for (const row of missingKeys) {
+    const startKey = JSON.parse(String(row.body)).startKey;
+    if (typeof startKey !== "string") continue;
+    await query(
+      "INSERT INTO mg_attempt_keys (tenant,start_key,attempt_id) VALUES (?,?,?) ON CONFLICT DO NOTHING",
+      [tenant, startKey, String(row.id)],
+    );
+    added++;
+  }
+  const unscheduled = await query(
+    `SELECT a.id FROM mg_attempts a LEFT JOIN mg_schedules s
+    ON s.tenant=a.tenant AND s.attempt_id=a.id
+    WHERE a.tenant=? AND s.attempt_id IS NULL AND a.state IN (${dueList}) LIMIT 500`,
+    [tenant],
+  );
+  for (const row of unscheduled) {
+    await query(
+      "INSERT INTO mg_schedules (tenant,attempt_id,next_ms,retries) VALUES (?,?,?,?) ON CONFLICT DO NOTHING",
+      [tenant, String(row.id), 0, 0],
+    );
+    added++;
+  }
+  return added;
+}
 const settlementKey = (scope: string) =>
   "mgs_" + createHash("sha256").update(scope).digest("hex").slice(0, 32);
 async function save(

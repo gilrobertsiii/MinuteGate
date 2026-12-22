@@ -71,6 +71,12 @@ export async function merchantService(
         state: attempt.state,
         receipt: await store.receipt(tenant, attempt.quoteId),
       };
+    // A paid quote never starts another collection. Only reconciliation may
+    // still ask the provider, so a second payment is recorded, not lost.
+    if (op !== "lookup") {
+      const paid = await store.receipt(tenant, attempt.quoteId);
+      if (paid) return { state: attempt.state, receipt: paid };
+    }
     const quote = await lookup(attempt.quoteId);
     if (!quote) throw new Error("Unknown quote");
     let timer: NodeJS.Timeout | undefined;

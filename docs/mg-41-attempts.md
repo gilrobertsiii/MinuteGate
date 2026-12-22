@@ -54,11 +54,16 @@ owning attempt is idempotent.
 
 ## One winner, one compensation case
 
-The first settlement on a quote writes the receipt (`mg_receipts`, one per
-quote) and a `won` row in `mg_settlements`. Any further settlement on the same
-quote, by any method, is stored as `conflict` and appended to the quote's single
+Settlement rows are keyed by the scoped transaction, so a replay of one
+transaction is a no-op while a different transaction is a new fact, even when
+two concurrent verifications of the same attempt confirm it. The first
+settlement on a quote writes the receipt (`mg_receipts`, one per quote) and a
+`won` row in `mg_settlements`. Any further settlement on the same quote, by any
+attempt or method, is stored as `conflict` and appended to the quote's single
 compensation case in `mg_compensations` (state `open`, winner, extra
-settlements). Retries always return the winning receipt. MG-51 turns open
+settlements). Once a quote has a receipt, `initiate` and `verify` on any other
+attempt make no provider call; only `reconcile` still asks the provider, so a
+payment already in flight is recorded rather than lost. Retries always return the winning receipt. MG-51 turns open
 cases into refunds; until then they are operator work (MG-49).
 
 ## Tables and migrations

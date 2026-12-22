@@ -265,8 +265,48 @@ for (const engine of ["sqlite", "postgres"] as const) {
       const kase = await first.compensation(q6.quoteId);
       assert.equal(kase?.state, "open");
       assert.equal(kase?.winner, two.attempt.id);
-      assert.deepEqual(kase?.settlements, [one.attempt.id]);
+      assert.equal(kase?.settlements.length, 1);
       assert.equal(await first.compensation(q.quoteId), null);
+
+      // 5b. Concurrent verifications of one attempt confirm two different
+      // transactions: the second is a new fact, not a replay.
+      const q9 = await first.issue(terms("twice"), "twice");
+      const twice = await first.begin(q9.quoteId, "card", "twice");
+      let n = 0;
+      behaviour.card = async (quote) => {
+        const tx = "tx-twice-" + ++n;
+        await new Promise((ok) => setTimeout(ok, 20));
+        return settled(tx)(quote, "");
+      };
+      const both = await Promise.all([
+        first.verify(twice.attempt.id, "p1"),
+        worker.verify(twice.attempt.id, "p2"),
+      ]);
+      assert.deepEqual(both[0].receipt, both[1].receipt);
+      assert.equal(await count("mg_settlements", tenant, q9.quoteId), 2);
+      assert.equal(await count("mg_receipts", tenant, q9.quoteId), 1);
+      assert.equal((await first.compensation(q9.quoteId))?.settlements.length, 1);
+
+      // 5c. Once reconciliation pays the quote, a replacement attempt that is
+      // still open never calls the provider to collect again.
+      const q10 = await first.issue(terms("replaced"), "replaced");
+      const old = await first.begin(q10.quoteId, "card", "replaced-1");
+      behaviour.card = async () => ({ status: "declined" });
+      await first.verify(old.attempt.id, "p");
+      const replacement = await first.begin(q10.quoteId, "card", "replaced-2");
+      behaviour.card = settled("tx-replaced");
+      const paidLate = await first.reconcile(old.attempt.id);
+      assert.equal(paidLate.receipt?.id, old.attempt.id);
+      const before = calls.card.length;
+      assert.deepEqual(
+        (await first.initiate(replacement.attempt.id)).receipt,
+        paidLate.receipt,
+      );
+      assert.deepEqual(
+        (await worker.verify(replacement.attempt.id, "p")).receipt,
+        paidLate.receipt,
+      );
+      assert.equal(calls.card.length, before);
 
       // 6. Expired quotes, unknown methods and the attempt bound.
       const q7 = await first.issue(terms("bounded"), "bounded");

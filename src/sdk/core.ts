@@ -61,7 +61,9 @@ export interface Compensation {
   id: string;
   quoteId: string;
   state: "open";
+  // The winning receipt's attempt ID.
   winner: string;
+  // IDs of the extra settlements (mg_settlements rows in state "conflict").
   settlements: string[];
 }
 export type Delivery = "pending" | "delivered" | "lost";

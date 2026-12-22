@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   identifier,
   openStates,
@@ -332,9 +332,14 @@ export function createStore(tx: Transaction): Store {
           if (isOpen) await save("rejected");
           return outcome(isOpen ? "rejected" : attempt.state);
         }
+        // One settlement row per scoped transaction: a replay of the same
+        // transaction is a no-op, a different transaction is a new fact even
+        // for the same attempt.
+        const settlementId =
+          "mgs_" + createHash("sha256").update(scope).digest("hex").slice(0, 32);
         const [seen] = await query(
           "SELECT id FROM mg_settlements WHERE tenant=? AND id=?",
-          [tenant, attempt.id],
+          [tenant, settlementId],
         );
         if (seen) return outcome("settled");
         const winner = await loadReceipt(query, tenant, attempt.quoteId);
@@ -342,7 +347,7 @@ export function createStore(tx: Transaction): Store {
           "INSERT INTO mg_settlements (tenant,id,quote_id,state,body,updated_ms) VALUES (?,?,?,?,?,?)",
           [
             tenant,
-            attempt.id,
+            settlementId,
             attempt.quoteId,
             winner ? "conflict" : "won",
             JSON.stringify({
@@ -355,7 +360,7 @@ export function createStore(tx: Transaction): Store {
             nowMs,
           ],
         );
-        await save("settled");
+        if (attempt.state !== "settled") await save("settled");
         if (!winner) {
           const receipt: Receipt = {
             id: attempt.id,
@@ -384,7 +389,7 @@ export function createStore(tx: Transaction): Store {
               winner: winner.id,
               settlements: [],
             };
-        kase.settlements.push(attempt.id);
+        kase.settlements.push(settlementId);
         if (prior)
           await query(
             "UPDATE mg_compensations SET body=?, updated_ms=? WHERE tenant=? AND id=?",

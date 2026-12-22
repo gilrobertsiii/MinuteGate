@@ -57,7 +57,8 @@
     "sandbox:client": "npm run build --silent && node dist/examples/client.js",
     "verify:0.1": "node scripts/verify-0.1.mjs",
     "sandbox:stripe": "npm run build && node dist/examples/stripe-realbox.js",
-    "test:pack": "npm run build && node scripts/test-pack.mjs"
+    "test:pack": "npm run build && node scripts/test-pack.mjs",
+    "drill:recovery": "npm run build && node scripts/recovery-drill.mjs"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^9.6.0",

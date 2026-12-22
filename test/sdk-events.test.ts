@@ -324,6 +324,9 @@ for (const engine of ["sqlite", "postgres"] as const) {
         [tenant, "mgc_legacy", q6.quoteId, "open",
           JSON.stringify({ id: "mgc_legacy", quoteId: q6.quoteId, state: "open", winner: t6.id, settlements: ["mgs_old"] }), "1"],
       );
+      // status() backfills the quote it was asked about, whatever else is missing.
+      assert.equal((await restarted.status(q6.quoteId)).delivery, "pending");
+      await rows("DELETE FROM mg_notifications WHERE tenant=? AND quote_id=?", [tenant, q6.quoteId]);
       assert.ok((await restarted.deliveries()).some((n) => n.receiptId === paid6.receipt?.id));
       assert.deepEqual((await restarted.compensation(q6.quoteId))?.reasons, ["duplicate_settlement"]);
       await sendTo({ ...legacy, id: "evt_" + randomUUID(), kind: "reversed" });

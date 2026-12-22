@@ -451,7 +451,7 @@ export function createStore(tx: Transaction): Store {
       return tx(tenant, async (query) => {
         identifier(quoteId);
         const receipt = await loadReceipt(query, tenant, quoteId);
-        if (receipt) await backfillNotifications(query, tenant, 100);
+        if (receipt) await backfillNotifications(query, tenant, 1, quoteId);
         const [n] = await query(
           "SELECT body, state FROM mg_notifications WHERE tenant=? AND quote_id=?",
           [tenant, quoteId],
@@ -537,14 +537,20 @@ async function loadCompensation(query: Query, tenant: string, quoteId: string) {
 }
 // Receipts recorded before the outbox existed get their delivery event the
 // first time the outbox is read, so no paid resource is left out.
-async function backfillNotifications(query: Query, tenant: string, limit: number) {
+async function backfillNotifications(
+  query: Query,
+  tenant: string,
+  limit: number,
+  quoteId?: string,
+) {
   const missing = await query(
     `SELECT r.body AS receipt, r.updated_ms AS recorded, q.body AS quote
     FROM mg_receipts r JOIN mg_quotes q ON q.tenant=r.tenant AND q.id=r.quote_id
-    WHERE r.tenant=? AND NOT EXISTS (SELECT 1 FROM mg_notifications n
+    WHERE r.tenant=? ${quoteId ? "AND r.quote_id=?" : ""} AND NOT EXISTS (
+      SELECT 1 FROM mg_notifications n
       WHERE n.tenant=r.tenant AND n.quote_id=r.quote_id)
     ORDER BY r.updated_ms LIMIT ?`,
-    [tenant, limit],
+    quoteId ? [tenant, quoteId, limit] : [tenant, limit],
   );
   for (const row of missing) {
     const receipt = JSON.parse(String(row.receipt)) as Receipt;

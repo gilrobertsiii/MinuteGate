@@ -31,12 +31,48 @@ export interface Receipt extends Attempt {
 }
 export type State =
   "pending" | "unavailable" | "declined" | "rejected" | "settled";
+// "started" means a provider call may have begun. Started, pending and
+// unavailable attempts are open: each blocks any new payable attempt on the
+// quote until reconciliation resolves it.
+export type AttemptState = "started" | State;
+export const openStates: readonly AttemptState[] = [
+  "started",
+  "pending",
+  "unavailable",
+];
+export interface AttemptRecord extends Attempt {
+  // Stable provider idempotency key, issued once per logical attempt.
+  startKey: string;
+  state: AttemptState;
+  createdMs: number;
+  updatedMs: number;
+}
+export interface Begun {
+  attempt: AttemptRecord;
+  // Present when the quote is already paid: retries get the original receipt.
+  receipt: Receipt | null;
+}
+export interface Outcome {
+  state: AttemptState;
+  receipt: Receipt | null;
+}
+// One open case per quote lists every settlement beyond the winning receipt.
+export interface Compensation {
+  id: string;
+  quoteId: string;
+  state: "open";
+  // The winning receipt's attempt ID.
+  winner: string;
+  // IDs of the extra settlements (mg_settlements rows in state "conflict").
+  settlements: string[];
+}
 export type Delivery = "pending" | "delivered" | "lost";
 export interface PaymentService {
   issue(input: Terms, requestKey: string): Promise<Quote>;
-  begin(quoteId: string, method: string, requestKey: string): Promise<Attempt>;
-  verify(attemptId: string, proof: string): Promise<State>;
-  reconcile(attemptId: string): Promise<State>;
+  begin(quoteId: string, method: string, requestKey: string): Promise<Begun>;
+  initiate(attemptId: string): Promise<Outcome>;
+  verify(attemptId: string, proof: string): Promise<Outcome>;
+  reconcile(attemptId: string): Promise<Outcome>;
   receipt(quoteId: string): Promise<Receipt | null>;
   refund(
     input: { receiptId: string; amountMinor: number },

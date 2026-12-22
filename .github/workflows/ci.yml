@@ -14,6 +14,22 @@ jobs:
     strategy:
       matrix:
         node: [20, 22, 24]
+    # Disposable PostgreSQL for the store conformance tests (MG-41). The
+    # container lives only for this job, so trust auth carries no secret.
+    services:
+      postgres:
+        image: postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      MG_TEST_POSTGRES: postgres://postgres@localhost:5432/postgres
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:

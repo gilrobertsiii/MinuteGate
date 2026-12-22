@@ -1,0 +1,46 @@
+{
+  "paymentRequired": {
+    "x402Version": 2,
+    "resource": { "url": "https://parking.example/api/agent/v1/checkouts/checkout-001" },
+    "accepts": [
+      {
+        "scheme": "exact",
+        "network": "eip155:84532",
+        "asset": "0x036CbD53842c5426634e7929541eC2318f3dCF7e",
+        "amount": "55000000",
+        "payTo": "0x209693Bc6afc0C5328bA36FaF03C514EF312287C",
+        "maxTimeoutSeconds": 300,
+        "extra": { "name": "USDC", "version": "2", "mg": "eyJ2IjoxfQ.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }
+      }
+    ]
+  },
+  "paymentSignature": {
+    "x402Version": 2,
+    "accepted": {
+      "scheme": "exact",
+      "network": "eip155:84532",
+      "asset": "0x036CbD53842c5426634e7929541eC2318f3dCF7e",
+      "amount": "55000000",
+      "payTo": "0x209693Bc6afc0C5328bA36FaF03C514EF312287C",
+      "maxTimeoutSeconds": 300,
+      "extra": { "name": "USDC", "version": "2", "mg": "eyJ2IjoxfQ.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }
+    },
+    "payload": {
+      "signature": "0x2d6a7588d6acca505cbf0d9a4a227e0c52c6c34008c8e8986a1283259764173608a2ce6496642e377d6da8dbbf5836e9bd15092f9ecab05ded3d6293af148b571c",
+      "authorization": {
+        "from": "0x857b06519E91e3A54538791bDbb0E22373e36b66",
+        "to": "0x209693Bc6afc0C5328bA36FaF03C514EF312287C",
+        "value": "55000000",
+        "validAfter": "1740672089",
+        "validBefore": "1740672154",
+        "nonce": "0xf3746613c2d920b5fdabc0856f2aeb2d4f88ee6037b8cc5d04a71a4462f13480"
+      }
+    }
+  },
+  "paymentResponse": {
+    "success": true,
+    "transaction": "0x1f6a3c0b5e4d2a8f9c7b6e5d4c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b",
+    "network": "eip155:84532",
+    "payer": "0x857b06519E91e3A54538791bDbb0E22373e36b66"
+  }
+}

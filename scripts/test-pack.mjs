@@ -42,8 +42,9 @@ try {
      import {postgresStore} from "minutegate/stores/postgres";
      import {createStore} from "minutegate/stores";
      import * as sdk from "minutegate";
-     import {startMockPayPal, simulatedLightningNode} from "minutegate/testing";
+     import {startMockPayPal, simulatedLightningNode, simulatedBase} from "minutegate/testing";
      import {lightningAdapter} from "minutegate/adapters/lightning";
+     import {usdcAdapter} from "minutegate/adapters/usdc";
      assert.equal(typeof merchantService,"function");
      assert.equal(typeof lightningAdapter,"function");
      assert.equal(typeof postgresStore,"function");
@@ -53,6 +54,8 @@ try {
      assert.throws(()=>new Registry([]),/disabled/);
      await assert.rejects(startMockPayPal(),/disabled/);
      assert.throws(()=>simulatedLightningNode(),/disabled/);
+     assert.throws(()=>simulatedBase("0x036CbD53842c5426634e7929541eC2318f3dCF7e"),/disabled/);
+     assert.throws(()=>usdcAdapter({network:"eip155:84532",asset:"0x036CbD53842c5426634e7929541eC2318f3dCF7e",secret:"x".repeat(32),payees:{},facilitator:{},chain:{network:"eip155:84532"}}),/disabled/);
      assert.throws(()=>lightningAdapter({network:"regtest",secret:"x".repeat(32),payees:{},rate:async()=>null}),/disabled/);
      ${
        sqlite

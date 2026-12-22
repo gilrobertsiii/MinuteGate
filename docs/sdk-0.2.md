@@ -15,6 +15,7 @@ aliases and refuses mock startup and the test registry in production.
 | /adapters | Register server-side test providers and inspect capabilities |
 | /adapters/lightning | L402 invoices and preimage proofs on test networks (MG-43) |
 | /adapters/usdc | x402 v2 USDC on Base Sepolia through a facilitator (MG-46, MG-8) |
+| /adapters/stripe | Read-only checks of merchant-created Stripe test sessions (MG-42) |
 | /stores | Storage interface and additive SQL migrations |
 | /stores/sqlite | Local development with optional better-sqlite3 |
 | /stores/postgres | Host-supplied pg-compatible pool with transaction support |
@@ -80,7 +81,9 @@ settlement evidence (see docs/mg-41-attempts.md). MG-47 and MG-48 add signed
 provider events, the reconciliation worker and the receipt outbox. MG-43 adds
 the Lightning L402 adapter for test networks (see docs/mg-43-lightning.md).
 MG-46 adds x402 v2 USDC on Base Sepolia with MG-8 gate 8 (see
-docs/mg-46-usdc.md). The other adapters and refunds are MG-42/45/51. Dispatch is a low-level contract test facility,
+docs/mg-46-usdc.md). MG-42 adds read-only verification of merchant-created
+Stripe Embedded Checkout test sessions (see docs/mg-42-stripe.md). PayPal and
+refunds are MG-45 and MG-51. Dispatch is a low-level contract test facility,
 not an exactly-once collection mechanism. Only use synthetic, side-effect-free
 test actions until the durable orchestration exists.
 

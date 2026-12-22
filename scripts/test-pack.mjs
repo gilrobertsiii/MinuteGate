@@ -45,6 +45,7 @@ try {
      import {startMockPayPal, simulatedLightningNode, simulatedBase} from "minutegate/testing";
      import {lightningAdapter} from "minutegate/adapters/lightning";
      import {usdcAdapter} from "minutegate/adapters/usdc";
+     import {stripeAdapter} from "minutegate/adapters/stripe";
      assert.equal(typeof merchantService,"function");
      assert.equal(typeof lightningAdapter,"function");
      assert.equal(typeof postgresStore,"function");
@@ -54,6 +55,7 @@ try {
      assert.throws(()=>new Registry([]),/disabled/);
      await assert.rejects(startMockPayPal(),/disabled/);
      assert.throws(()=>simulatedLightningNode(),/disabled/);
+     assert.throws(()=>stripeAdapter({account:"acct_test1",reader:{read:async()=>null}}),/disabled/);
      assert.throws(()=>simulatedBase("0x036CbD53842c5426634e7929541eC2318f3dCF7e"),/disabled/);
      assert.throws(()=>usdcAdapter({network:"eip155:84532",asset:"0x036CbD53842c5426634e7929541eC2318f3dCF7e",secret:"x".repeat(32),payees:{},facilitator:{},chain:{network:"eip155:84532"}}),/disabled/);
      assert.throws(()=>lightningAdapter({network:"regtest",secret:"x".repeat(32),payees:{},rate:async()=>null}),/disabled/);

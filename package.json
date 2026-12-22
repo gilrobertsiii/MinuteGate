@@ -40,6 +40,10 @@
       "types": "./dist/src/sdk/usdc.d.ts",
       "import": "./dist/src/sdk/usdc.js"
     },
+    "./adapters/stripe": {
+      "types": "./dist/src/sdk/stripe.d.ts",
+      "import": "./dist/src/sdk/stripe.js"
+    },
     "./stores": {
       "types": "./dist/src/sdk/store.d.ts",
       "import": "./dist/src/sdk/store.js"

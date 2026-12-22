@@ -7,3 +7,10 @@ export type { MockPayPal, MockPayPalOptions } from "./mock-paypal.js";
 // MG-44: deterministic file-backed provider for restart and recovery drills.
 export { ledgerProvider, readLedger, signLedgerEvent } from "./sdk/ledger.js";
 export type { LedgerEntry, LedgerOptions } from "./sdk/ledger.js";
+// MG-43: simulated regtest Lightning node and BOLT11 invoice encoder.
+export {
+  simulatedLightningNode,
+  encodeInvoice,
+  compressedKey,
+} from "./sdk/lightning-sim.js";
+export type { SimulatedNode, InvoiceFields } from "./sdk/lightning-sim.js";

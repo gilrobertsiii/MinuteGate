@@ -32,6 +32,10 @@
       "types": "./dist/src/sdk/adapters.d.ts",
       "import": "./dist/src/sdk/adapters.js"
     },
+    "./adapters/lightning": {
+      "types": "./dist/src/sdk/lightning.d.ts",
+      "import": "./dist/src/sdk/lightning.js"
+    },
     "./stores": {
       "types": "./dist/src/sdk/store.d.ts",
       "import": "./dist/src/sdk/store.js"

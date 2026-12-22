@@ -42,14 +42,18 @@ try {
      import {postgresStore} from "minutegate/stores/postgres";
      import {createStore} from "minutegate/stores";
      import * as sdk from "minutegate";
-     import {startMockPayPal} from "minutegate/testing";
+     import {startMockPayPal, simulatedLightningNode} from "minutegate/testing";
+     import {lightningAdapter} from "minutegate/adapters/lightning";
      assert.equal(typeof merchantService,"function");
+     assert.equal(typeof lightningAdapter,"function");
      assert.equal(typeof postgresStore,"function");
      assert.equal(typeof createStore,"function");
      assert.ok(!("MOCK_CREDENTIALS" in sdk));
      process.env.NODE_ENV="production";
      assert.throws(()=>new Registry([]),/disabled/);
      await assert.rejects(startMockPayPal(),/disabled/);
+     assert.throws(()=>simulatedLightningNode(),/disabled/);
+     assert.throws(()=>lightningAdapter({network:"regtest",secret:"x".repeat(32),payees:{},rate:async()=>null}),/disabled/);
      ${
        sqlite
          ? `

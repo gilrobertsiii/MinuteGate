@@ -53,23 +53,25 @@ The proposed PaymentService interface separates these operations:
 1. issue(terms, key) persists a quote. Repeating the same key and equivalent
    terms in the same merchant/environment returns the same record. Changed
    terms conflict. An expired replay never extends the deadline.
-2. begin(quoteId, method, key) will atomically claim a provider start before I/O.
+2. begin(quoteId, method, key) atomically claims one attempt and its provider
+   start key before I/O, or returns the original receipt if the quote is paid.
    Persist the approved key on the merchant side. The browser retry closure
    reuses the same key and cannot approve changed terms.
-3. verify(attemptId, proof) will consult the server-side provider. A submitted
-   authorization alone cannot establish settlement. Lookup failures are
-   unavailable, with the original attempt still unresolved.
-4. reconcile(attemptId) will retrieve the original provider outcome before any
-   new collection. Retain late and conflicting evidence for manual resolution.
-5. receipt(quoteId) will retrieve a winning receipt. Delivery separately moves
+3. verify(attemptId, proof) consults the server-side provider. A submitted
+   authorization alone cannot establish settlement. Lookup failures and
+   timeouts are unavailable, with the original attempt still unresolved.
+4. reconcile(attemptId) retrieves the original provider outcome. An open
+   attempt blocks any new collection on the quote. Late and conflicting
+   evidence is retained, and a second settlement opens a compensation case.
+5. receipt(quoteId) retrieves the winning receipt. Delivery separately moves
    from pending to delivered or lost. The merchant confirms inventory.
 6. refund(input, key) will support authorized partial or full returns, with
    pending, confirmed, manual or failed outcomes.
 
-This sprint implements quote issuance, retrieval, retention and test adapter
-dispatch. The complete PaymentService is a design interface. Durable provider
-claims and settlement are MG-41. Actual adapters, recovery, outbox and refunds
-are MG-42/43/45/46/47/48/51. Dispatch is a low-level contract test facility,
+Quote issuance, retrieval, retention and test adapter dispatch shipped in
+Sprint 2. MG-41 adds durable attempt claims, scoped transaction uniqueness and
+settlement evidence (see docs/mg-41-attempts.md). Actual adapters, signed
+events, outbox and refunds are MG-42/43/45/46/47/48/51. Dispatch is a low-level contract test facility,
 not an exactly-once collection mechanism. Only use synthetic, side-effect-free
 test actions until the durable orchestration exists.
 
@@ -119,7 +121,8 @@ used orders to order_not_found (MG-27/29). See SPEC.md for exceptions.
 
 Set MG_TEST_POSTGRES to a disposable database URL with CREATE SCHEMA rights
 for PostgreSQL conformance. Each test creates and removes only a randomly
-named test schema. The PostgreSQL case reports a skip when unconfigured.
+named test schema. The PostgreSQL case reports a skip when unconfigured. CI
+runs it against a disposable PostgreSQL 17 service container.
 npm run test:pack installs the private archive twice, checks browser imports
 and reports its SHA-512 integrity. No package is published.
 

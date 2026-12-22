@@ -16,6 +16,17 @@ import {
   type Receipt,
 } from "./core.js";
 import { type Result, type Settlement } from "./adapters.js";
+import {
+  getRefund,
+  listRefunds,
+  listSettlements,
+  moveRefund,
+  requestRefund,
+  type Refund,
+  type RefundAudit,
+  type RefundInput,
+  type RefundState,
+} from "./refunds.js";
 
 export interface BeginInput {
   quoteId: string;
@@ -73,6 +84,19 @@ export interface Store {
     nowMs: number,
   ): Promise<Notification>;
   status(tenant: string, quoteId: string): Promise<PaymentStatus>;
+  // MG-51 refund ledger.
+  requestRefund(tenant: string, requestKey: string, input: RefundInput, nowMs: number): Promise<Refund>;
+  moveRefund(
+    tenant: string,
+    id: string,
+    to: RefundState,
+    actor: RefundAudit["actor"],
+    nowMs: number,
+    evidence?: Refund["evidence"],
+  ): Promise<{ refund: Refund; changed: boolean }>;
+  refund(tenant: string, id: string): Promise<Refund | null>;
+  refunds(tenant: string, quoteId: string): Promise<Refund[]>;
+  settlements(tenant: string, quoteId: string): ReturnType<typeof listSettlements>;
 }
 type Row = Record<string, unknown>;
 export type Query = (
@@ -524,6 +548,14 @@ export function createStore(tx: Transaction): Store {
         return next;
       });
     },
+    requestRefund: (tenant, key, input, nowMs) =>
+      tx(tenant, (query) => requestRefund(query, tenant, key, input, nowMs)),
+    moveRefund: (tenant, id, to, actor, nowMs, evidence) =>
+      tx(tenant, (query) => moveRefund(query, tenant, id, to, actor, nowMs, evidence)),
+    refund: (tenant, id) => tx(tenant, (query) => getRefund(query, tenant, id)),
+    refunds: (tenant, quoteId) => tx(tenant, (query) => listRefunds(query, tenant, quoteId)),
+    settlements: (tenant, quoteId) =>
+      tx(tenant, (query) => listSettlements(query, tenant, quoteId)),
     status(tenant, quoteId) {
       return tx(tenant, async (query) => {
         identifier(quoteId);

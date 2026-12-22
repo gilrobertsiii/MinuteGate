@@ -72,8 +72,9 @@ The proposed PaymentService interface separates these operations:
    inventory. Signed provider events arrive through ingest(), and
    reconcileDue() checks open attempts with bounded backoff (MG-47/48, see
    docs/mg-47-48-events-outbox.md).
-6. refund(input, key) will support authorized partial or full returns, with
-   pending, confirmed, manual or failed outcomes.
+6. refund(input, key) executes a merchant-approved full or partial return
+   against one settlement, with requested, submitted, confirmed, failed and
+   manual review states (MG-51, see docs/mg-51-refunds.md).
 
 Quote issuance, retrieval, retention and test adapter dispatch shipped in
 Sprint 2. MG-41 adds durable attempt claims, scoped transaction uniqueness and
@@ -83,7 +84,7 @@ the Lightning L402 adapter for test networks (see docs/mg-43-lightning.md).
 MG-46 adds x402 v2 USDC on Base Sepolia with MG-8 gate 8 (see
 docs/mg-46-usdc.md). MG-42 adds read-only verification of merchant-created
 Stripe Embedded Checkout test sessions (see docs/mg-42-stripe.md). PayPal and
-refunds are MG-45 and MG-51. Dispatch is a low-level contract test facility,
+the refund ledger is MG-51 (see docs/mg-51-refunds.md). PayPal is MG-45. Dispatch is a low-level contract test facility,
 not an exactly-once collection mechanism. Only use synthetic, side-effect-free
 test actions until the durable orchestration exists.
 

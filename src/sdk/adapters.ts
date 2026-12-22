@@ -39,8 +39,25 @@ export interface ProviderEvent {
   result: Result;
   occurredAtMs: number;
 }
+// MG-51: a provider that can return money. Keyed by the refund ID, so a
+// repeated submit never refunds twice. Methods without it go to manual review.
+export interface RefundRequest {
+  refundId: string;
+  transactionId: string;
+  amountMinor: number;
+  currency: "USD";
+}
+export interface RefundAnswer {
+  state: "submitted" | "confirmed" | "failed" | "manual";
+  // The provider's own reference, required as evidence for "confirmed".
+  providerRef?: string;
+}
 export interface Adapter {
   method: string;
+  refunds?: {
+    submit(quote: Quote, request: RefundRequest): Promise<RefundAnswer>;
+    lookup(quote: Quote, request: RefundRequest): Promise<RefundAnswer>;
+  };
   actions: Partial<
     Record<Capability, (quote: Quote, reference: string) => Promise<Result>>
   >;
@@ -55,6 +72,7 @@ export interface Adapter {
 export class Registry {
   private readonly methods = new Map<string, Adapter["actions"]>();
   private readonly events = new Map<string, NonNullable<Adapter["events"]>>();
+  private readonly refunders = new Map<string, NonNullable<Adapter["refunds"]>>();
   constructor(adapters: readonly Adapter[]) {
     if (isProduction())
       throw new Error("Test providers disabled in production");
@@ -63,6 +81,7 @@ export class Registry {
         throw new Error("Invalid adapter");
       this.methods.set(a.method, Object.freeze({ ...a.actions }));
       if (a.events) this.events.set(a.method, a.events);
+      if (a.refunds) this.refunders.set(a.method, a.refunds);
     }
   }
   supports(method: string, op: Capability) {
@@ -120,6 +139,34 @@ export class Registry {
       ["unavailable", "pending", "declined", "rejected"].includes(r.status)
       ? r
       : { status: "unavailable" };
+  }
+  refundable(method: string) {
+    return this.refunders.has(method);
+  }
+  // Ask the provider about a refund. Any failure or malformed answer is
+  // "unavailable": the refund stays where it was and reconciles later.
+  async refund(
+    op: "submit" | "lookup",
+    quote: Quote,
+    method: string,
+    request: RefundRequest,
+  ): Promise<RefundAnswer | { state: "unavailable" }> {
+    const r = this.refunders.get(method);
+    if (!r) return { state: "unavailable" };
+    let a: RefundAnswer;
+    try {
+      a = await r[op](readQuote(quote), request);
+    } catch {
+      return { state: "unavailable" };
+    }
+    if (!a || !["submitted", "confirmed", "failed", "manual"].includes(a.state))
+      return { state: "unavailable" };
+    if (a.state === "confirmed") {
+      if (typeof a.providerRef !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(a.providerRef))
+        return { state: "unavailable" };
+      return { state: "confirmed", providerRef: a.providerRef };
+    }
+    return { state: a.state };
   }
   // Authenticate a raw provider event. Any failure is a rejection.
   async authenticate(

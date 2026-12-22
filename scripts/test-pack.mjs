@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync, readFileSync } from "node:fs";
+import { copyFileSync, mkdtempSync, rmSync, writeFileSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { build } from "esbuild";
@@ -63,6 +63,18 @@ try {
     execFileSync(process.execPath, ["--input-type=module", "-e", consumer], {
       cwd,
     });
+    if (sqlite) {
+      // MG-44: the restart recovery drill against the installed archive.
+      copyFileSync("scripts/recovery-drill.mjs", join(cwd, "drill.mjs"));
+      const out = execFileSync(process.execPath, ["drill.mjs"], {
+        cwd,
+        encoding: "utf8",
+      });
+      const summary = JSON.parse(out.trim().split("\n").pop());
+      assert.equal(summary.unexplained, 0);
+      assert.equal(summary.collections, summary.receipts);
+      console.log("Recovery drill passed on the packed SDK:", summary.scenarios, "scenarios");
+    }
     const result = await build({
       stdin: {
         contents:

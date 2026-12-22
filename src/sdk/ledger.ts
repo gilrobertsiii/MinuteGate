@@ -1,0 +1,119 @@
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { isProduction } from "../env.js";
+import { select, type Quote } from "./core.js";
+import { type Adapter, type Result } from "./adapters.js";
+
+// MG-44: a deterministic, file-backed test provider. It models a provider with
+// idempotency keys: `initiate` charges at most once per start key, `lookup`
+// finds the charge by start key, and a lookup that finds nothing voids the key
+// so a late call can never charge it afterwards. The ledger is an append-only
+// JSON-lines file, so a separate process (a restarted worker) sees the same
+// provider state. Nothing here moves money; every charge is simulated.
+export interface LedgerEntry {
+  kind: "charge" | "void";
+  startKey: string;
+  quoteId: string;
+  resourceId: string;
+  billerId: string;
+  payeeRef: string;
+  amountMinor: number;
+  transactionId: string;
+  settledAtMs: number;
+}
+export interface LedgerOptions {
+  method: string;
+  file: string;
+  // Test hooks: answer pending, or charge and then lose the response.
+  behaviour?: (quote: Quote) => "settle" | "pending" | "lose-response";
+  // Test hook run right after a charge is written, before the response.
+  afterCharge?: () => void;
+}
+export function readLedger(file: string): LedgerEntry[] {
+  if (!existsSync(file)) return [];
+  return readFileSync(file, "utf8")
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as LedgerEntry);
+}
+export function ledgerProvider(options: LedgerOptions): Adapter {
+  if (isProduction()) throw new Error("Test providers disabled in production");
+  const { method, file, behaviour = () => "settle", afterCharge } = options;
+  const find = (startKey: string) =>
+    readLedger(file).find((e) => e.startKey === startKey);
+  // Claim a start key exactly once across processes, as a provider's
+  // idempotency store would. The loser waits for the winner's entry.
+  async function claim(startKey: string, entry: LedgerEntry) {
+    try {
+      writeFileSync(file + "." + startKey, "", { flag: "wx" });
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+      for (let i = 0; i < 200; i++) {
+        const prior = find(startKey);
+        if (prior) return prior;
+        await new Promise((ok) => setTimeout(ok, 10));
+      }
+      throw new Error("Provider busy");
+    }
+    appendFileSync(file, JSON.stringify(entry) + "\n");
+    return entry;
+  }
+  const settled = (e: LedgerEntry): Result => ({
+    status: "settled",
+    quoteId: e.quoteId,
+    payeeRef: e.payeeRef,
+    amountMinor: e.amountMinor,
+    currency: "USD",
+    transactionId: e.transactionId,
+    settledAtMs: e.settledAtMs,
+  });
+  return {
+    method,
+    actions: {
+      async initiate(quote, startKey) {
+        const prior = find(startKey);
+        if (prior?.kind === "void") return { status: "declined" };
+        if (prior) return settled(prior);
+        const mode = behaviour(quote);
+        if (mode === "pending") return { status: "pending" };
+        const d = select(quote, method);
+        const charge: LedgerEntry = {
+          kind: "charge",
+          startKey,
+          quoteId: quote.quoteId,
+          resourceId: quote.resourceId,
+          billerId: quote.billerId,
+          payeeRef: d.payeeRef,
+          amountMinor: quote.amountMinor,
+          transactionId: "sim_" + startKey,
+          settledAtMs: Date.now() - 1,
+        };
+        const entry = await claim(startKey, charge);
+        if (entry.kind === "void") return { status: "declined" };
+        if (entry === charge) afterCharge?.();
+        if (mode === "lose-response") throw new Error("Response lost");
+        return settled(entry);
+      },
+      async verify() {
+        return { status: "pending" };
+      },
+      async lookup(quote, startKey) {
+        const prior = find(startKey);
+        if (prior?.kind === "charge") return settled(prior);
+        if (prior?.kind === "void") return { status: "declined" };
+        // Not found: void the key so it can never charge later.
+        const entry = await claim(startKey, {
+          kind: "void",
+          startKey,
+          quoteId: quote.quoteId,
+          resourceId: quote.resourceId,
+          billerId: quote.billerId,
+          payeeRef: "",
+          amountMinor: 0,
+          transactionId: "",
+          settledAtMs: 0,
+        });
+        return entry.kind === "charge" ? settled(entry) : { status: "declined" };
+      },
+    },
+  };
+}

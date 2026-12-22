@@ -4,3 +4,6 @@
 
 export { startMockPayPal, MOCK_CREDENTIALS } from "./mock-paypal.js";
 export type { MockPayPal, MockPayPalOptions } from "./mock-paypal.js";
+// MG-44: deterministic file-backed provider for restart and recovery drills.
+export { ledgerProvider, readLedger } from "./sdk/ledger.js";
+export type { LedgerEntry, LedgerOptions } from "./sdk/ledger.js";

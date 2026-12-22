@@ -1,0 +1,129 @@
+// MG-26: static site hardening. Reads site/ from disk only: checks the
+// Vercel security headers, robots.txt, sitemap.xml and that referenced images exist.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+// Compiled to dist/test/, so the repository root is two levels up.
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
+const SITE = join(ROOT, "site");
+
+interface HeaderRule {
+  source: string;
+  headers: { key: string; value: string }[];
+}
+
+function readText(rel: string): string {
+  return readFileSync(join(SITE, rel), "utf8");
+}
+
+function globalHeaders(): Map<string, string> {
+  const config = JSON.parse(readText("vercel.json")) as { headers?: HeaderRule[] };
+  const rule = (config.headers ?? []).find((r) => r.source === "/(.*)");
+  assert.ok(rule, "vercel.json has a headers rule for /(.*)");
+  return new Map(rule.headers.map((h) => [h.key.toLowerCase(), h.value]));
+}
+
+function parseCsp(value: string): Map<string, string> {
+  const directives = new Map<string, string>();
+  for (const part of value.split(";")) {
+    const [name, ...sources] = part.trim().split(/\s+/);
+    if (name) directives.set(name.toLowerCase(), sources.join(" "));
+  }
+  return directives;
+}
+
+function htmlPages(dir = SITE, rel = ""): string[] {
+  const pages: string[] = [];
+  for (const entry of readdirSync(dir)) {
+    const full = join(dir, entry);
+    if (statSync(full).isDirectory()) pages.push(...htmlPages(full, join(rel, entry)));
+    else if (entry.endsWith(".html")) pages.push(join(rel, entry));
+  }
+  return pages;
+}
+
+test("vercel.json sets the required security headers", () => {
+  const headers = globalHeaders();
+  assert.equal(headers.get("x-content-type-options"), "nosniff");
+  assert.equal(headers.get("referrer-policy"), "strict-origin-when-cross-origin");
+  assert.equal(headers.get("x-frame-options"), "DENY");
+  assert.equal(
+    headers.get("strict-transport-security"),
+    "max-age=63072000; includeSubDomains; preload"
+  );
+  const permissions = headers.get("permissions-policy") ?? "";
+  for (const feature of ["camera", "microphone", "geolocation", "payment", "usb"]) {
+    assert.match(permissions, new RegExp(`(^|, )${feature}=\\(\\)`), feature);
+  }
+  assert.ok(!permissions.includes("interest-cohort"), "no retired interest-cohort token");
+});
+
+test("header CSP blocks framing and inline code", () => {
+  const value = globalHeaders().get("content-security-policy");
+  assert.ok(value, "Content-Security-Policy header is set");
+  const csp = parseCsp(value);
+  assert.equal(csp.get("frame-ancestors"), "'none'");
+  assert.ok(!value.includes("'unsafe-inline'"), "no 'unsafe-inline'");
+  assert.ok(!value.includes("'unsafe-eval'"), "no 'unsafe-eval'");
+});
+
+test("header CSP is at least as strict as every page's meta CSP", () => {
+  const header = parseCsp(globalHeaders().get("content-security-policy") ?? "");
+  const pages = htmlPages();
+  assert.ok(pages.length >= 7, "found the site pages");
+  for (const page of pages) {
+    const html = readText(page);
+    const meta = /http-equiv="Content-Security-Policy"\s+content="([^"]+)"/.exec(html);
+    assert.ok(meta, `${page} has a meta CSP`);
+    for (const [name, sources] of parseCsp(meta[1])) {
+      assert.equal(header.get(name), sources, `${page}: ${name} matches the header`);
+    }
+    // Nothing on the page needs inline code or styles.
+    assert.doesNotMatch(html, /<script(?![^>]*\ssrc=)[^>]*>/, `${page}: no inline <script>`);
+    assert.doesNotMatch(html, /<style[\s>]/, `${page}: no <style> block`);
+    assert.doesNotMatch(html, /\sstyle="/, `${page}: no style attribute`);
+    assert.doesNotMatch(html, /\son[a-z]+="/, `${page}: no inline event handler`);
+  }
+});
+
+test("robots.txt allows crawling and points to the sitemap", () => {
+  const robots = readText("robots.txt");
+  assert.match(robots, /^User-agent: \*$/m);
+  assert.match(robots, /^Allow: \/$/m);
+  assert.doesNotMatch(robots, /^Disallow: \/\s*$/m);
+  assert.match(robots, /^Sitemap: https:\/\/minutegate\.dev\/sitemap\.xml$/m);
+});
+
+test("every sitemap URL maps to an existing page", () => {
+  const sitemap = readText("sitemap.xml");
+  const urls = [...sitemap.matchAll(/<loc>([^<]+)<\/loc>/g)].map((m) => m[1]);
+  assert.deepEqual(
+    urls.map((u) => new URL(u).pathname).sort(),
+    ["/", "/about/", "/apps/", "/docs/", "/protocol/", "/quickstart/"]
+  );
+  for (const url of urls) {
+    const { origin, pathname } = new URL(url);
+    assert.equal(origin, "https://minutegate.dev");
+    assert.ok(pathname.endsWith("/"), `${url} ends with a slash`);
+    assert.ok(existsSync(join(SITE, pathname, "index.html")), `${url} has an index.html`);
+  }
+});
+
+test("every image the site references exists", () => {
+  for (const page of htmlPages()) {
+    const html = readText(page);
+    const refs = [
+      ...[...html.matchAll(/\ssrc="(images\/[^"]+)"/g)].map((m) => m[1]),
+      ...[...html.matchAll(/\ssrcset="([^"]+)"/g)].flatMap((m) =>
+        m[1].split(",").map((c) => c.trim().split(/\s+/)[0])
+      ),
+    ];
+    for (const ref of refs) {
+      assert.ok(existsSync(join(SITE, dirname(page), ref)), `${page}: ${ref} exists`);
+    }
+  }
+});

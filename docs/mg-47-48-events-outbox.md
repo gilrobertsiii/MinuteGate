@@ -58,4 +58,8 @@ gets `late_payment`.
 
 Step 4 adds `mg_attempt_keys` and `mg_schedules`; step 5 adds a unique index
 so each quote has at most one delivery event. Both are additive. Attempts
-claimed before step 4 have no schedule row; reconcile them by ID.
+claimed before step 4 have no schedule row; reconcile them by ID. Receipts
+recorded before step 5 get their delivery event the first time `deliveries()`
+or `status()` reads the outbox, and compensation cases written before it are
+read with an empty reason list (or `duplicate_settlement` when they already
+list extra settlements).

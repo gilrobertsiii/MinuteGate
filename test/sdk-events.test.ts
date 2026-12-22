@@ -73,7 +73,12 @@ for (const engine of ["sqlite", "postgres"] as const) {
             )
           ).rows;
         }
-        return sql.prepare(statement).all(...params) as Record<string, unknown>[];
+        const st = sql.prepare(statement);
+        if (!st.reader) {
+          st.run(...params);
+          return [];
+        }
+        return st.all(...params) as Record<string, unknown>[];
       }
       const tenant = tenantKey("first", "demo");
       const count = async (table: string, quoteId: string) =>
@@ -306,6 +311,26 @@ for (const engine of ["sqlite", "postgres"] as const) {
       assert.equal(s4b.paid, true);
       assert.equal(s4b.delivery, "lost");
       assert.deepEqual(s4b.compensation, ["inventory_lost"]);
+
+      // Upgrade from MG-41/MG-44 data: a receipt with no delivery event and a
+      // case without reasons (Vercel Agent Review on PR #21).
+      const q6 = await restarted.issue(terms("legacy"), "legacy");
+      const t6 = (await restarted.begin(q6.quoteId, "sim", "legacy")).attempt;
+      const legacy = event(t6.startKey, q6);
+      const paid6 = await sendTo(legacy);
+      await rows("DELETE FROM mg_notifications WHERE tenant=? AND quote_id=?", [tenant, q6.quoteId]);
+      await rows(
+        "INSERT INTO mg_compensations (tenant,id,quote_id,state,body,updated_ms) VALUES (?,?,?,?,?,?)",
+        [tenant, "mgc_legacy", q6.quoteId, "open",
+          JSON.stringify({ id: "mgc_legacy", quoteId: q6.quoteId, state: "open", winner: t6.id, settlements: ["mgs_old"] }), "1"],
+      );
+      assert.ok((await restarted.deliveries()).some((n) => n.receiptId === paid6.receipt?.id));
+      assert.deepEqual((await restarted.compensation(q6.quoteId))?.reasons, ["duplicate_settlement"]);
+      await sendTo({ ...legacy, id: "evt_" + randomUUID(), kind: "reversed" });
+      assert.deepEqual((await restarted.compensation(q6.quoteId))?.reasons, [
+        "duplicate_settlement",
+        "reversed",
+      ]);
 
       // Every receipt has exactly one delivery event.
       const orphan = await rows(

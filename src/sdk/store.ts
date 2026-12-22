@@ -325,13 +325,9 @@ export function createStore(tx: Transaction): Store {
       );
     },
     compensation(tenant, quoteId) {
-      return tx(tenant, async (query) => {
-        const [row] = await query(
-          "SELECT body FROM mg_compensations WHERE tenant=? AND quote_id=?",
-          [tenant, identifier(quoteId)],
-        );
-        return row ? (JSON.parse(String(row.body)) as Compensation) : null;
-      });
+      return tx(tenant, (query) =>
+        loadCompensation(query, tenant, identifier(quoteId)),
+      );
     },
     attemptByStartKey(tenant, startKey) {
       return tx(tenant, async (query) => {
@@ -419,14 +415,15 @@ export function createStore(tx: Transaction): Store {
       });
     },
     deliveries(tenant, limit) {
-      return tx(tenant, async (query) =>
-        (
+      return tx(tenant, async (query) => {
+        await backfillNotifications(query, tenant, limit);
+        return (
           await query(
             "SELECT body, state FROM mg_notifications WHERE tenant=? AND state='pending' ORDER BY updated_ms, id LIMIT ?",
             [tenant, limit],
           )
-        ).map(readNotification),
-      );
+        ).map(readNotification);
+      });
     },
     acknowledge(tenant, id, outcome, nowMs) {
       return tx(tenant, async (query) => {
@@ -454,6 +451,7 @@ export function createStore(tx: Transaction): Store {
       return tx(tenant, async (query) => {
         identifier(quoteId);
         const receipt = await loadReceipt(query, tenant, quoteId);
+        if (receipt) await backfillNotifications(query, tenant, 100);
         const [n] = await query(
           "SELECT body, state FROM mg_notifications WHERE tenant=? AND quote_id=?",
           [tenant, quoteId],
@@ -529,7 +527,48 @@ async function loadCompensation(query: Query, tenant: string, quoteId: string) {
     "SELECT body FROM mg_compensations WHERE tenant=? AND quote_id=?",
     [tenant, quoteId],
   );
-  return row ? (JSON.parse(String(row.body)) as Compensation) : null;
+  if (!row) return null;
+  // Cases written before migration step 5 carry no reasons or nullable winner.
+  const kase = JSON.parse(String(row.body)) as Compensation;
+  kase.winner ??= null;
+  kase.settlements ??= [];
+  kase.reasons ??= kase.settlements.length ? ["duplicate_settlement"] : [];
+  return kase;
+}
+// Receipts recorded before the outbox existed get their delivery event the
+// first time the outbox is read, so no paid resource is left out.
+async function backfillNotifications(query: Query, tenant: string, limit: number) {
+  const missing = await query(
+    `SELECT r.body AS receipt, r.updated_ms AS recorded, q.body AS quote
+    FROM mg_receipts r JOIN mg_quotes q ON q.tenant=r.tenant AND q.id=r.quote_id
+    WHERE r.tenant=? AND NOT EXISTS (SELECT 1 FROM mg_notifications n
+      WHERE n.tenant=r.tenant AND n.quote_id=r.quote_id)
+    ORDER BY r.updated_ms LIMIT ?`,
+    [tenant, limit],
+  );
+  for (const row of missing) {
+    const receipt = JSON.parse(String(row.receipt)) as Receipt;
+    const quote = readQuote(JSON.parse(String(row.quote)));
+    const recordedMs = Number(row.recorded);
+    const note: Notification = {
+      id: "mgn_" + receipt.id,
+      receiptId: receipt.id,
+      quoteId: receipt.quoteId,
+      resourceId: quote.resourceId,
+      method: receipt.method,
+      transactionId: receipt.transactionId,
+      settledAtMs: receipt.settledAtMs,
+      recordedMs,
+      discoveredLate: recordedMs >= quote.expiresAtMs,
+      state: "pending",
+      updatedMs: recordedMs,
+    };
+    await query(
+      `INSERT INTO mg_notifications (tenant,id,quote_id,state,body,updated_ms)
+      VALUES (?,?,?,?,?,?) ON CONFLICT (tenant,id) DO NOTHING`,
+      [tenant, note.id, note.quoteId, note.state, JSON.stringify(note), recordedMs],
+    );
+  }
 }
 // Open the quote's single case, or add to it.
 async function compensate(

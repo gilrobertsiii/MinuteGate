@@ -1,6 +1,8 @@
 // Minimal PayPal Orders v2 client for the PayPal SANDBOX only.
 // Uses the global fetch in Node 20+. No third-party dependencies.
 
+import { isProduction } from "./env.js";
+
 export const PAYPAL_SANDBOX_BASE = "https://api-m.sandbox.paypal.com";
 
 export interface PayPalConfig {
@@ -9,7 +11,7 @@ export interface PayPalConfig {
   /**
    * Defaults to the PayPal sandbox. The only other accepted value is a
    * loopback http URL (127.0.0.1 / localhost), used by the in-repo mock; it is
-   * refused when NODE_ENV is "production".
+   * refused when NODE_ENV names production (trimmed, case-insensitive).
    */
   baseUrl?: string;
   /** Per-request timeout for calls to PayPal, in ms. Default 10000. */
@@ -62,7 +64,7 @@ function checkBaseUrl(baseUrl: string, env: NodeJS.ProcessEnv = process.env): st
   const url = new URL(baseUrl);
   const loopback = url.hostname === "127.0.0.1" || url.hostname === "localhost";
   if (baseUrl.replace(/\/$/, "") === PAYPAL_SANDBOX_BASE) return PAYPAL_SANDBOX_BASE;
-  if (url.protocol === "http:" && env.NODE_ENV === "production") {
+  if (url.protocol === "http:" && isProduction(env)) {
     throw new Error(
       `MinuteGate refuses a plain-http PayPal base URL (${baseUrl}) when NODE_ENV=production; ` +
         `the local PayPal mock is for tests and development only. Use ${PAYPAL_SANDBOX_BASE}.`,

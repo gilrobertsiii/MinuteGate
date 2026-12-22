@@ -1,3 +1,4 @@
+import { isProduction } from "../env.js";
 import { readQuote, select, type Quote, type State } from "./core.js";
 export type Capability =
   "initiate" | "approve" | "verify" | "capture" | "lookup" | "refund";
@@ -21,7 +22,7 @@ export interface Adapter {
 export class Registry {
   private readonly methods = new Map<string, Adapter["actions"]>();
   constructor(adapters: readonly Adapter[]) {
-    if (process.env.NODE_ENV === "production")
+    if (isProduction())
       throw new Error("Test providers disabled in production");
     for (const a of adapters) {
       if (this.methods.has(a.method) || typeof a.actions.verify !== "function")

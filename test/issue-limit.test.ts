@@ -57,6 +57,20 @@ test("a full gate does not use up the client's references", () => {
   assert.equal(g.stats().issuingClients, 0);
 });
 
+test("sweep drops expired issuing-client windows from stats().issuingClients", () => {
+  let clock = 1_000_000;
+  const g = gate({
+    now: () => clock,
+    clientIssueLimit: { maxReferences: 1, windowSeconds: 60 },
+    sweepIntervalMs: 1e12,
+  });
+  g.paymentRequired(undefined, "a");
+  assert.equal(g.stats().issuingClients, 1);
+  clock += 60_000;
+  g.sweep();
+  assert.equal(g.stats().issuingClients, 0);
+});
+
 test("clientIssueLimit: false turns the limit off", () => {
   const g = gate({ clientIssueLimit: false });
   for (let i = 0; i < 100; i++) g.paymentRequired(undefined, "a");

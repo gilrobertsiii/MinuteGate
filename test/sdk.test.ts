@@ -115,3 +115,19 @@ test("adapter conformance: offered methods, verified account, replay and explici
     status: "unsupported",
   });
 });
+test("Registry is refused when NODE_ENV names production, ignoring case and space", () => {
+  const adapter: Adapter = {
+    method: "lightning",
+    actions: { verify: async () => ({ status: "pending" }) },
+  };
+  const saved = process.env.NODE_ENV;
+  try {
+    for (const value of ["Production", " production ", "PRODUCTION"]) {
+      process.env.NODE_ENV = value;
+      assert.throws(() => new Registry([adapter]), /Test providers disabled in production/);
+    }
+  } finally {
+    if (saved === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = saved;
+  }
+});

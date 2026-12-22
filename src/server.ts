@@ -29,8 +29,11 @@ export interface GateOptions {
    */
   retainSeconds?: number;
   /**
-   * Upper bound on references held in memory. When reached, expired entries
-   * are swept first. New issuance fails at capacity. Default 10000.
+   * Upper bound on references held in memory. When reached, past-retention
+   * entries are swept immediately, then already-expired retained entries
+   * with no check in flight are dropped oldest-first. New issuance fails
+   * only if the store is still full of unexpired or in-flight references.
+   * Default 10000.
    */
   maxReferences?: number;
   /** Minimum time between background sweeps of expired entries, in ms. Default 30000. */
@@ -335,10 +338,10 @@ export class MinuteGate {
 
   /**
    * Drops references (and the order ids that used them) whose retention window
-   * has passed. References with a check in flight are never dropped.
+   * has passed, plus expired not-found, client, and issuing windows.
+   * References with a check in flight are never dropped.
    */
-  sweep(): void {
-    const now = this.now();
+  sweep(now = this.now()): void {
     this.lastSweep = now;
     for (const [ref, entry] of this.issued) {
       if (now > entry.expiresAt + this.retainMs && !this.pendingRefs.has(ref)) this.issued.delete(ref);
@@ -352,17 +355,32 @@ export class MinuteGate {
     for (const [client, entry] of this.clients) {
       if (now >= entry.resetAt) this.clients.delete(client);
     }
+    for (const [client, entry] of this.issuing) {
+      if (now >= entry.resetAt) this.issuing.delete(client);
+    }
   }
 
   private maybeSweep(): void {
-    if (this.now() - this.lastSweep >= this.sweepIntervalMs) this.sweep();
+    const now = this.now();
+    if (now - this.lastSweep >= this.sweepIntervalMs) this.sweep(now);
   }
 
   // A buyer may still be approving an order before the first proof arrives.
-  // Refuse new issuance rather than invalidate any outstanding reference.
-  private makeRoom(): void {
-    this.maybeSweep();
-    if (this.issued.size >= this.maxReferences) throw new ReferenceCapacityError("Reference capacity reached");
+  // Refuse new issuance rather than invalidate any outstanding unexpired reference.
+  private makeRoom(now = this.now()): void {
+    if (this.issued.size < this.maxReferences) {
+      this.maybeSweep();
+      return;
+    }
+    this.sweep(now);
+    if (this.issued.size < this.maxReferences) return;
+    for (const [ref, entry] of this.issued) {
+      if (now > entry.expiresAt && !this.pendingRefs.has(ref)) {
+        this.issued.delete(ref);
+        if (this.issued.size < this.maxReferences) return;
+      }
+    }
+    throw new ReferenceCapacityError("Reference capacity reached");
   }
 
   /**

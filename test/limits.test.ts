@@ -268,6 +268,96 @@ test("mock PayPal drops old orders and expired tokens", async () => {
   }
 });
 
+test("makeRoom forces a sweep so past-retention entries do not cause a spurious 503", () => {
+  let clock = 1_000_000;
+  const gate = new MinuteGate({
+    paypal: stubPayPal(async () => {
+      throw new Error("not called");
+    }),
+    maxReferences: 2,
+    ttlSeconds: 1,
+    retainSeconds: 1,
+    sweepIntervalMs: 30_000,
+    now: () => clock,
+  });
+  gate.paymentRequired();
+  gate.paymentRequired();
+  assert.equal(gate.stats().references, 2);
+  // Past expiry + retention, but still inside the 30s sweep interval: a throttled
+  // maybeSweep would leave the store full and throw 503.
+  clock += 2_001;
+  gate.paymentRequired();
+  assert.equal(gate.stats().references, 1);
+});
+
+test("makeRoom reclaims expired-but-retained references before 503 and keeps unexpired ones", async () => {
+  let clock = 5_000_000;
+  let release!: () => void;
+  const hold = new Promise<void>((r) => (release = r));
+  let pendingRef = "";
+  const gate = new MinuteGate({
+    paypal: stubPayPal(async (id) => {
+      throw new Error(`unexpected lookup ${id}`);
+    }),
+    maxReferences: 3,
+    ttlSeconds: 10,
+    retainSeconds: 60,
+    sweepIntervalMs: 1e12,
+    now: () => clock,
+  });
+  const a = gate.paymentRequired().reference;
+  const b = gate.paymentRequired().reference;
+  const c = gate.paymentRequired().reference;
+  clock += 10_001;
+  // All three are expired but still retained. Oldest (a) is reclaimed.
+  const d = gate.paymentRequired().reference;
+  assert.equal(gate.stats().references, 3);
+  assert.deepEqual(await gate.check(formatProof({ reference: a, orderId: "GONE" })), {
+    ok: false,
+    code: "unknown_reference",
+  });
+  assert.deepEqual(await gate.check(formatProof({ reference: b, orderId: "STILL" })), {
+    ok: false,
+    code: "reference_expired",
+  });
+
+  gate.paymentRequired();
+  gate.paymentRequired();
+  assert.deepEqual(await gate.check(formatProof({ reference: b, orderId: "GONE" })), {
+    ok: false,
+    code: "unknown_reference",
+  });
+  assert.deepEqual(await gate.check(formatProof({ reference: c, orderId: "GONE" })), {
+    ok: false,
+    code: "unknown_reference",
+  });
+  // d and the two newest are unexpired: capacity refuses rather than evicting them.
+  assert.throws(() => gate.paymentRequired(), ReferenceCapacityError);
+  assert.equal(gate.stats().references, 3);
+  assert.deepEqual(await gate.check(formatProof({ reference: d, orderId: "DNE" })), {
+    ok: false,
+    code: "paypal_unavailable",
+  });
+
+  const full = new MinuteGate({
+    paypal: stubPayPal(async (id) => {
+      await hold;
+      return capturedOrder(id, pendingRef);
+    }),
+    maxReferences: 1,
+    ttlSeconds: 1,
+    retainSeconds: 60,
+    sweepIntervalMs: 1e12,
+    now: () => clock,
+  });
+  pendingRef = full.paymentRequired().reference;
+  const inFlight = full.check(formatProof({ reference: pendingRef, orderId: "HOLD" }));
+  clock += 2_000;
+  assert.throws(() => full.paymentRequired(), ReferenceCapacityError);
+  release();
+  assert.equal((await inFlight).ok, true);
+});
+
 test("an approving payer survives saturation before the first proof and capacity recovers", async (t) => {
   let clock = 1000;
   let first = "";

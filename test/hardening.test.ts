@@ -11,6 +11,7 @@ import { PayPalError, PayPalSandboxClient, PAYPAL_SANDBOX_BASE, type Order } fro
 import { formatProof, PROOF_HEADER } from "../src/protocol.js";
 import { syntheticMockPayments } from "../src/sandbox-gate.js";
 import { makeQuote } from "../src/payment-adapter.js";
+import { startMockPayPal } from "../src/mock-paypal.js";
 
 /** Stand-in PayPal client: counts lookups and answers with `answer`. */
 function stubPayPal(answer: (id: string) => Promise<Order>): { paypal: PayPalSandboxClient; calls: () => number } {
@@ -444,6 +445,14 @@ test("a plain-http PayPal base URL is refused when NODE_ENV=production", () => {
     // The sandbox itself is still accepted in production.
     assert.equal(new PayPalSandboxClient({ clientId: "x", clientSecret: "y" }).baseUrl, PAYPAL_SANDBOX_BASE);
 
+    for (const value of ["Production", " production ", "PRODUCTION"]) {
+      process.env.NODE_ENV = value;
+      assert.throws(
+        () => new PayPalSandboxClient({ clientId: "x", clientSecret: "y", baseUrl: "http://127.0.0.1:9" }),
+        /NODE_ENV=production/,
+      );
+    }
+
     for (const value of ["test", "development"]) {
       process.env.NODE_ENV = value;
       assert.equal(
@@ -456,6 +465,19 @@ test("a plain-http PayPal base URL is refused when NODE_ENV=production", () => {
       new PayPalSandboxClient({ clientId: "x", clientSecret: "y", baseUrl: "http://localhost:9/" }).baseUrl,
       "http://localhost:9",
     );
+  } finally {
+    if (saved === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = saved;
+  }
+});
+
+test("startMockPayPal is refused when NODE_ENV names production, ignoring case and space", async () => {
+  const saved = process.env.NODE_ENV;
+  try {
+    for (const value of ["Production", " production ", "PRODUCTION"]) {
+      process.env.NODE_ENV = value;
+      await assert.rejects(() => startMockPayPal(), /disabled in production/);
+    }
   } finally {
     if (saved === undefined) delete process.env.NODE_ENV;
     else process.env.NODE_ENV = saved;

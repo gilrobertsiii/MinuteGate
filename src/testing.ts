@@ -1,6 +1,6 @@
 // Test and development helpers: `import { startMockPayPal } from "minutegate/testing"`.
 // Nothing here talks to PayPal; the mock listens on 127.0.0.1 only. A PayPal
-// client pointed at it is refused when NODE_ENV=production.
+// client pointed at it is refused when NODE_ENV names production.
 
 export { startMockPayPal, MOCK_CREDENTIALS } from "./mock-paypal.js";
 export type { MockPayPal, MockPayPalOptions } from "./mock-paypal.js";

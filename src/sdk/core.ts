@@ -31,14 +31,15 @@ export interface Receipt extends Attempt {
 }
 export type State =
   "pending" | "unavailable" | "declined" | "rejected" | "settled";
-// "started" means a provider call may have begun. Started, pending and
-// unavailable attempts are open: each blocks any new payable attempt on the
-// quote until reconciliation resolves it.
-export type AttemptState = "started" | State;
+// "started" means a provider call may have begun. Started, pending,
+// unavailable and review attempts are open: each blocks any new payable
+// attempt on the quote until reconciliation or an operator resolves it.
+export type AttemptState = "started" | "review" | State;
 export const openStates: readonly AttemptState[] = [
   "started",
   "pending",
   "unavailable",
+  "review",
 ];
 export interface AttemptRecord extends Attempt {
   // Stable provider idempotency key, issued once per logical attempt.
@@ -46,6 +47,9 @@ export interface AttemptRecord extends Attempt {
   state: AttemptState;
   createdMs: number;
   updatedMs: number;
+  // MG-47: reconciliation tries so far and what happens next.
+  retries?: number;
+  nextAction?: "reconcile" | "operator_review";
 }
 export interface Begun {
   attempt: AttemptRecord;
@@ -55,18 +59,53 @@ export interface Begun {
 export interface Outcome {
   state: AttemptState;
   receipt: Receipt | null;
+  // True when a provider event was a replay and changed nothing.
+  duplicate?: boolean;
 }
-// One open case per quote lists every settlement beyond the winning receipt.
+export type CompensationReason =
+  | "duplicate_settlement"
+  | "late_payment"
+  | "reversed"
+  | "reversal_unmatched"
+  | "inventory_lost";
+// One open case per quote collects everything that needs money returned or
+// an operator: extra settlements, late payments, reversals, lost inventory.
 export interface Compensation {
   id: string;
   quoteId: string;
   state: "open";
-  // The winning receipt's attempt ID.
-  winner: string;
-  // IDs of the extra settlements (mg_settlements rows in state "conflict").
+  // The winning receipt's attempt ID, if the quote has one.
+  winner: string | null;
+  // IDs of the settlements involved (mg_settlements rows).
   settlements: string[];
+  reasons: CompensationReason[];
 }
 export type Delivery = "pending" | "delivered" | "lost";
+// MG-48: one replayable delivery event per receipt, committed with it.
+export interface Notification {
+  id: string;
+  receiptId: string;
+  quoteId: string;
+  resourceId: string;
+  method: string;
+  transactionId: string;
+  settledAtMs: number;
+  recordedMs: number;
+  // Paid in time, but only learned about after the hold expired.
+  discoveredLate: boolean;
+  state: Delivery;
+  updatedMs: number;
+}
+// Paid and delivered are separate facts. Nothing here confirms a booking:
+// the merchant does that when it acknowledges delivery.
+export interface PaymentStatus {
+  quoteId: string;
+  paid: boolean;
+  receiptId: string | null;
+  delivery: Delivery | null;
+  discoveredLate: boolean;
+  compensation: CompensationReason[] | null;
+}
 export interface PaymentService {
   issue(input: Terms, requestKey: string): Promise<Quote>;
   begin(quoteId: string, method: string, requestKey: string): Promise<Begun>;

@@ -84,6 +84,12 @@ for (const engine of ["sqlite", "postgres"] as const) {
         );
       }
 
+      async function rawInsert(statement: string, params: string[]) {
+        if (engine === "postgres") {
+          let i = 0;
+          await pool.query(statement.replace(/\?/g, () => "$" + ++i), params);
+        } else sql.prepare(statement).run(...params);
+      }
       // Each method's behaviour is switched per step; calls are counted.
       const behaviour: Record<string, Behaviour> = {};
       const calls: Record<string, string[]> = { card: [], wallet: [] };
@@ -151,6 +157,14 @@ for (const engine of ["sqlite", "postgres"] as const) {
       assert.equal(x.attempt.startKey, y.attempt.startKey);
       assert.equal(x.attempt.state, "started");
       assert.equal(await count("mg_attempts", tenant, q.quoteId), 1);
+      // The partial unique index refuses a second open attempt on its own,
+      // even if application checks were bypassed (QA 18266).
+      await assert.rejects(
+        rawInsert(
+          "INSERT INTO mg_attempts (tenant,id,quote_id,state,body,updated_ms) VALUES (?,?,?,?,?,?)",
+          [tenant, "mga_direct", q.quoteId, "pending", "{}", "1"],
+        ),
+      );
       await assert.rejects(
         first.begin(q.quoteId, "wallet", "approve-1"),
         /Request key conflict/,
@@ -198,6 +212,10 @@ for (const engine of ["sqlite", "postgres"] as const) {
       const reused = await first.verify(reuse.attempt.id, "proof");
       assert.equal(reused.state, "rejected");
       assert.equal(reused.receipt, null);
+      assert.equal(await count("mg_provider_events", tenant, q2.quoteId), 1);
+      // Seeing the same reuse again adds no new evidence rows (Debug 18263).
+      await first.reconcile(reuse.attempt.id);
+      await first.reconcile(reuse.attempt.id);
       assert.equal(await count("mg_provider_events", tenant, q2.quoteId), 1);
       const other = await connect(b, "second");
       const q3 = await other.issue(terms("reuse"), "reuse");

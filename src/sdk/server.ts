@@ -23,6 +23,10 @@ export interface ServiceOptions {
   providerTimeoutMs?: number;
   // Upper bound on logical attempts per quote.
   maxAttempts?: number;
+  // MG-47: first reconciliation check after a start, doubled on each retry.
+  reconcileBaseMs?: number;
+  // Unresolved after this many checks: the attempt moves to operator review.
+  maxReconcileRetries?: number;
 }
 // Resolve the session using trusted application code, never the checkout body.
 export async function merchantService(
@@ -32,12 +36,16 @@ export async function merchantService(
   capacity = 10000,
   options: ServiceOptions = {},
 ) {
-  const { providerTimeoutMs = 15000, maxAttempts = 20 } = options;
+  const {
+    providerTimeoutMs = 15000,
+    maxAttempts = 20,
+    reconcileBaseMs = 5000,
+    maxReconcileRetries = 6,
+  } = options;
   if (
-    !Number.isSafeInteger(providerTimeoutMs) ||
-    providerTimeoutMs <= 0 ||
-    !Number.isSafeInteger(maxAttempts) ||
-    maxAttempts <= 0
+    [providerTimeoutMs, maxAttempts, reconcileBaseMs, maxReconcileRetries].some(
+      (n) => !Number.isSafeInteger(n) || n <= 0,
+    )
   )
     throw new Error("Invalid service options");
   const merchant = await authenticate();
@@ -135,6 +143,7 @@ export async function merchantService(
         requestKey: identifier(requestKey),
         nowMs: Date.now(),
         maxAttempts,
+        firstCheckMs: Date.now() + reconcileBaseMs,
       });
     },
     attempt: (id: string) => store.attempt(tenant, identifier(id)),
@@ -147,6 +156,52 @@ export async function merchantService(
     receipt: (quoteId: string) => store.receipt(tenant, identifier(quoteId)),
     compensation: (quoteId: string) =>
       store.compensation(tenant, identifier(quoteId)),
+    // MG-47: accept a provider event only after the adapter verifies its
+    // signature and the SDK checks environment, account and attempt. A
+    // replayed event ID changes nothing; a stale status never regresses.
+    async ingest(method: string, payload: string, signature: string) {
+      const event = await registry.authenticate(
+        identifier(method),
+        payload,
+        signature,
+      );
+      if (!event || event.environment !== environment)
+        throw new Error("Event rejected");
+      const attempt = await store.attemptByStartKey(tenant, event.startKey);
+      if (!attempt || attempt.method !== method)
+        throw new Error("Event rejected");
+      const quote = await lookup(attempt.quoteId);
+      if (!quote) throw new Error("Event rejected");
+      const target = quote.offers.find((o) => o.method === method);
+      if (!target || target.payeeRef !== event.account)
+        throw new Error("Event rejected");
+      const result = registry.check(quote, target, event.result);
+      const key = "evt:" + method + ":" + identifier(event.id);
+      if (event.kind === "reversed") {
+        if (result.status !== "settled" && result.status !== "late")
+          throw new Error("Event rejected");
+        return store.reverse(tenant, attempt.id, result, Date.now(), key);
+      }
+      return store.record(tenant, attempt.id, result, Date.now(), key);
+    },
+    // MG-47: check due open attempts by reference, with bounded backoff.
+    async reconcileDue(limit = 50) {
+      const done = [];
+      for (const id of await store.due(tenant, Date.now(), limit)) {
+        await advance(id, "lookup", (startKey) => startKey);
+        const a = await store.reschedule(tenant, id, Date.now(), {
+          baseMs: reconcileBaseMs,
+          maxRetries: maxReconcileRetries,
+        });
+        done.push({ attemptId: a.id, state: a.state, nextAction: a.nextAction ?? null });
+      }
+      return done;
+    },
+    // MG-48: replayable delivery of settlement receipts.
+    deliveries: (limit = 50) => store.deliveries(tenant, limit),
+    acknowledge: (id: string, outcome: "delivered" | "lost") =>
+      store.acknowledge(tenant, identifier(id), outcome, Date.now()),
+    status: (quoteId: string) => store.status(tenant, identifier(quoteId)),
     prune: (beforeMs: number) => store.prune(tenant, beforeMs),
   };
 }

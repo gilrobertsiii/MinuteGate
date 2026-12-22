@@ -82,6 +82,8 @@ const terms = (biller, resourceId, expiresAtMs = deadline) => ({
 // One worker process: approve and pay a resource, optionally crashing.
 async function worker(ctx) {
   deadline = ctx.deadline;
+  // The connection string comes from the environment, never from argv.
+  ctx.postgres = process.env.MG_TEST_POSTGRES;
   const crash = () => process.exit(137);
   const { store, close } = await openStore(ctx, false);
   const svc = await service(ctx, ctx.biller, store, {
@@ -99,7 +101,8 @@ async function worker(ctx) {
 }
 function runWorker(ctx) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [self, "--worker", JSON.stringify(ctx)], {
+    const { postgres: _secret, ...args } = ctx;
+    const child = spawn(process.execPath, [self, "--worker", JSON.stringify(args)], {
       stdio: ["ignore", "inherit", "inherit"],
     });
     child.on("error", reject);
@@ -116,6 +119,7 @@ async function recover(svc, biller, resource, key) {
   return { q, attempt, receipt };
 }
 
+let unexplained = -1;
 async function drill(engine) {
   const dir = mkdtempSync(join(tmpdir(), "mg-drill-"));
   const ctx = {
@@ -243,7 +247,8 @@ async function drill(engine) {
     results.push({ engine, biller: "both", scenario: "cross-merchant isolation", collections: 0, receipts: 0, deliveries: 0, result: "pass" });
     // Every collection in the ledger is explained by exactly one receipt.
     const total = readLedger(ctx.ledger).filter((e) => e.kind === "charge").length;
-    assert.equal(total, deliveries.size);
+    unexplained = total - deliveries.size;
+    assert.equal(unexplained, 0);
   } finally {
     await close();
     if (admin) {
@@ -270,7 +275,7 @@ if (args[0] === "--worker") {
       scenarios: results.length,
       collections: results.reduce((n, r) => n + r.collections, 0),
       receipts: results.reduce((n, r) => n + r.receipts, 0),
-      unexplained: 0,
+      unexplained,
       note: "simulated provider; receipts are settlement evidence, not bookings",
     }),
   );

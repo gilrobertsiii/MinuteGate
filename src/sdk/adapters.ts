@@ -1,26 +1,52 @@
 import { isProduction } from "../env.js";
-import { readQuote, select, type Quote, type State } from "./core.js";
+import {
+  readQuote,
+  select,
+  type Destination,
+  type Environment,
+  type Quote,
+  type State,
+} from "./core.js";
 export type Capability =
   "initiate" | "approve" | "verify" | "capture" | "lookup" | "refund";
-export type Result =
-  | { status: Exclude<State, "settled"> }
-  | {
-      status: "settled";
-      quoteId: string;
-      payeeRef: string;
-      amountMinor: number;
-      currency: "USD";
-      transactionId: string;
-      settledAtMs: number;
-    };
+export interface Settlement {
+  // "late": the payment matches the quote but settled after its hold expired.
+  status: "settled" | "late";
+  quoteId: string;
+  payeeRef: string;
+  amountMinor: number;
+  currency: "USD";
+  transactionId: string;
+  settledAtMs: number;
+}
+export type Result = { status: Exclude<State, "settled"> } | Settlement;
+// MG-47: an authenticated provider event, after the adapter checked its
+// signature. The SDK still checks environment, account and attempt.
+export interface ProviderEvent {
+  id: string;
+  account: string;
+  environment: Environment;
+  startKey: string;
+  kind: "status" | "reversed";
+  result: Result;
+  occurredAtMs: number;
+}
 export interface Adapter {
   method: string;
   actions: Partial<
     Record<Capability, (quote: Quote, reference: string) => Promise<Result>>
   >;
+  // Return the event only when its signature and account context are valid.
+  events?: {
+    authenticate(
+      payload: string,
+      signature: string,
+    ): Promise<ProviderEvent | null>;
+  };
 }
 export class Registry {
   private readonly methods = new Map<string, Adapter["actions"]>();
+  private readonly events = new Map<string, NonNullable<Adapter["events"]>>();
   constructor(adapters: readonly Adapter[]) {
     if (isProduction())
       throw new Error("Test providers disabled in production");
@@ -28,6 +54,7 @@ export class Registry {
       if (this.methods.has(a.method) || typeof a.actions.verify !== "function")
         throw new Error("Invalid adapter");
       this.methods.set(a.method, Object.freeze({ ...a.actions }));
+      if (a.events) this.events.set(a.method, a.events);
     }
   }
   supports(method: string, op: Capability) {
@@ -58,7 +85,12 @@ export class Registry {
     } catch {
       return { status: "unavailable" };
     }
-    if (r?.status === "settled") {
+    return this.check(q, target, r);
+  }
+  // Validate a provider answer against the frozen offer. A matching payment
+  // after the hold expired is "late" evidence, never a receipt.
+  check(q: Quote, target: Destination, r: Result): Result {
+    if (r?.status === "settled" || r?.status === "late") {
       if (
         r.quoteId !== q.quoteId ||
         r.payeeRef !== target.payeeRef ||
@@ -68,15 +100,31 @@ export class Registry {
         !r.transactionId.trim() ||
         !Number.isSafeInteger(r.settledAtMs) ||
         r.settledAtMs <= 0 ||
-        r.settledAtMs > Date.now() ||
-        r.settledAtMs >= q.expiresAtMs
+        r.settledAtMs > Date.now()
       )
         return { status: "rejected" };
-      return r;
+      return {
+        ...r,
+        status: r.settledAtMs >= q.expiresAtMs ? "late" : "settled",
+      };
     }
     return r &&
       ["unavailable", "pending", "declined", "rejected"].includes(r.status)
       ? r
       : { status: "unavailable" };
+  }
+  // Authenticate a raw provider event. Any failure is a rejection.
+  async authenticate(
+    method: string,
+    payload: string,
+    signature: string,
+  ): Promise<ProviderEvent | null> {
+    const events = this.events.get(method);
+    if (!events) return null;
+    try {
+      return (await events.authenticate(payload, signature)) ?? null;
+    } catch {
+      return null;
+    }
   }
 }

@@ -1,7 +1,8 @@
+import { createHmac, timingSafeEqual } from "node:crypto";
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { isProduction } from "../env.js";
-import { select, type Quote } from "./core.js";
-import { type Adapter, type Result } from "./adapters.js";
+import { identifier, select, type Quote } from "./core.js";
+import { type Adapter, type ProviderEvent, type Result } from "./adapters.js";
 
 // MG-44: a deterministic, file-backed test provider. It models a provider with
 // idempotency keys: `initiate` charges at most once per start key, `lookup`
@@ -10,7 +11,8 @@ import { type Adapter, type Result } from "./adapters.js";
 // JSON-lines file, so a separate process (a restarted worker) sees the same
 // provider state. Nothing here moves money; every charge is simulated.
 export interface LedgerEntry {
-  kind: "charge" | "void";
+  // "pending": the payer has been asked but has not paid yet.
+  kind: "charge" | "void" | "pending";
   startKey: string;
   quoteId: string;
   resourceId: string;
@@ -27,6 +29,14 @@ export interface LedgerOptions {
   behaviour?: (quote: Quote) => "settle" | "pending" | "lose-response";
   // Test hook run right after a charge is written, before the response.
   afterCharge?: () => void;
+  // MG-47: accept HMAC-SHA256 signed events (see signLedgerEvent).
+  eventSecret?: string;
+}
+// Sign a simulated provider event the way ledgerProvider checks it.
+export function signLedgerEvent(secret: string, event: ProviderEvent) {
+  const payload = JSON.stringify(event);
+  const signature = createHmac("sha256", secret).update(payload).digest("hex");
+  return { payload, signature };
 }
 export function readLedger(file: string): LedgerEntry[] {
   if (!existsSync(file)) return [];
@@ -37,19 +47,30 @@ export function readLedger(file: string): LedgerEntry[] {
 }
 export function ledgerProvider(options: LedgerOptions): Adapter {
   if (isProduction()) throw new Error("Test providers disabled in production");
-  const { method, file, behaviour = () => "settle", afterCharge } = options;
-  const find = (startKey: string) =>
-    readLedger(file).find((e) => e.startKey === startKey);
+  const {
+    method,
+    file,
+    behaviour = () => "settle",
+    afterCharge,
+    eventSecret,
+  } = options;
+  // A final entry (charge or void) wins over any pending marker.
+  const find = (startKey: string) => {
+    const rows = readLedger(file).filter((e) => e.startKey === startKey);
+    return rows.find((e) => e.kind !== "pending") ?? rows[0];
+  };
   // Claim a start key exactly once across processes, as a provider's
   // idempotency store would. The loser waits for the winner's entry.
   async function claim(startKey: string, entry: LedgerEntry) {
+    // The key becomes part of a file name: allow identifiers only.
+    identifier(startKey);
     try {
       writeFileSync(file + "." + startKey, "", { flag: "wx" });
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
       for (let i = 0; i < 200; i++) {
         const prior = find(startKey);
-        if (prior) return prior;
+        if (prior && prior.kind !== "pending") return prior;
         await new Promise((ok) => setTimeout(ok, 10));
       }
       throw new Error("Provider busy");
@@ -66,15 +87,46 @@ export function ledgerProvider(options: LedgerOptions): Adapter {
     transactionId: e.transactionId,
     settledAtMs: e.settledAtMs,
   });
+  const events: Adapter["events"] = eventSecret
+    ? {
+        async authenticate(payload, signature) {
+          const expected = Buffer.from(
+            createHmac("sha256", eventSecret).update(payload).digest("hex"),
+          );
+          const given = Buffer.from(String(signature));
+          if (given.length !== expected.length || !timingSafeEqual(given, expected))
+            return null;
+          return JSON.parse(payload) as ProviderEvent;
+        },
+      }
+    : undefined;
   return {
     method,
+    ...(events ? { events } : {}),
     actions: {
       async initiate(quote, startKey) {
         const prior = find(startKey);
         if (prior?.kind === "void") return { status: "declined" };
-        if (prior) return settled(prior);
+        if (prior?.kind === "charge") return settled(prior);
         const mode = behaviour(quote);
-        if (mode === "pending") return { status: "pending" };
+        if (mode === "pending") {
+          if (!prior)
+            appendFileSync(
+              file,
+              JSON.stringify({
+                kind: "pending",
+                startKey,
+                quoteId: quote.quoteId,
+                resourceId: quote.resourceId,
+                billerId: quote.billerId,
+                payeeRef: "",
+                amountMinor: 0,
+                transactionId: "",
+                settledAtMs: 0,
+              } satisfies LedgerEntry) + "\n",
+            );
+          return { status: "pending" };
+        }
         const d = select(quote, method);
         const charge: LedgerEntry = {
           kind: "charge",
@@ -100,6 +152,8 @@ export function ledgerProvider(options: LedgerOptions): Adapter {
         const prior = find(startKey);
         if (prior?.kind === "charge") return settled(prior);
         if (prior?.kind === "void") return { status: "declined" };
+        // Asked but not paid yet: still open, not lost.
+        if (prior?.kind === "pending") return { status: "pending" };
         // Not found: void the key so it can never charge later.
         const entry = await claim(startKey, {
           kind: "void",

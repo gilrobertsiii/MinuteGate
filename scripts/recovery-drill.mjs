@@ -27,7 +27,9 @@ const BILLERS = {
 };
 const METHODS = ["sim", "alt"];
 
-async function openStore(ctx) {
+// Per docs/sdk-0.2.md, migrations run once on the coordinator; workers open
+// PostgreSQL with migrate:false so DDL never races live transactions.
+async function openStore(ctx, migrate = true) {
   if (ctx.engine === "postgres") {
     const { Pool } = await import("pg");
     const pool = new Pool({
@@ -35,7 +37,7 @@ async function openStore(ctx) {
       options: "-c search_path=" + ctx.schema,
     });
     const { postgresStore } = await import("minutegate/stores/postgres");
-    const store = await postgresStore(pool);
+    const store = await postgresStore(pool, { migrate });
     return { store, close: () => pool.end() };
   }
   const { sqliteStore } = await import("minutegate/stores/sqlite");
@@ -81,7 +83,7 @@ const terms = (biller, resourceId, expiresAtMs = deadline) => ({
 async function worker(ctx) {
   deadline = ctx.deadline;
   const crash = () => process.exit(137);
-  const { store, close } = await openStore(ctx);
+  const { store, close } = await openStore(ctx, false);
   const svc = await service(ctx, ctx.biller, store, {
     behaviour: () => ctx.mode ?? "settle",
     afterCharge: ctx.crash === "after-provider" ? crash : undefined,

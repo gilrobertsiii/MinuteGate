@@ -599,12 +599,14 @@ async function apply(
     [scope],
   );
   if (owner.tenant !== tenant || owner.attempt_id !== attempt.id) {
-    // A transaction cannot satisfy two quotes or two attempts. Keep the evidence.
+    // A transaction cannot satisfy two quotes or two attempts. Keep the
+    // evidence once per attempt and transaction, however often it is seen.
     await query(
-      "INSERT INTO mg_provider_events (tenant,id,quote_id,state,body,updated_ms) VALUES (?,?,?,?,?,?)",
+      `INSERT INTO mg_provider_events (tenant,id,quote_id,state,body,updated_ms)
+      VALUES (?,?,?,?,?,?) ON CONFLICT (tenant,id) DO NOTHING`,
       [
         tenant,
-        "mge_" + randomUUID(),
+        "mge_" + settlementKey(attempt.id + "|" + scope).slice(4),
         attempt.quoteId,
         "transaction_reused",
         JSON.stringify({

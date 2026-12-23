@@ -30,7 +30,7 @@ spike stay with MG-3.
 
 `usdc.checkProof(quote, proof)` returns one of these fixed problem codes:
 
-- **format:** shape, size (8 KB), addresses, numbers
+- **format:** shape, size (8 KB), addresses, numbers. The optional x402 v2 `resource` and `extensions` objects are allowed but not trusted; the signed binding names the attempt.
 - **signature:** the signature's shape
 - **binding:** signed by us, for this quote and attempt
 - **requirements:** `accepted` equals what was offered, field for field, and

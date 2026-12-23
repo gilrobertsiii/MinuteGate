@@ -189,6 +189,30 @@ test("settles once on chain; a replayed proof changes nothing", async (t) => {
   assert.equal(await svc.compensation(q.quoteId), null);
 });
 
+test("x402 v2 proofs with the optional resource and extensions fields are accepted", async (t) => {
+  // Vercel Agent Review on PR #23.
+  const { svc, usdc, base, started } = await setup(t);
+  const { q, attempt, ch } = await started("k-ext");
+  const payer = base.payer("fan");
+  const problem = async (proof: string) => {
+    const r = await usdc.checkProof(q, proof);
+    return r.ok ? "ok" : r.problem;
+  };
+  const extra = (x: PaymentPayload) =>
+    Object.assign(x, {
+      resource: { url: "https://parking.example/api/agent/v1/checkouts/checkout-001" },
+      extensions: { note: {} },
+    });
+  assert.equal(await problem(payer.pay(ch.header, (x) => void Object.assign(x, { extensions: "x" }))), "format");
+  assert.equal(await problem(payer.pay(ch.header, (x) => void Object.assign(x, { resource: [] }))), "format");
+  assert.equal(await problem(payer.pay(ch.header, (x) => void Object.assign(x, { other: {} }))), "format");
+  const proof = payer.pay(ch.header, (x) => void extra(x));
+  assert.equal(await problem(proof), "ok");
+  const out = await svc.verify(attempt.id, proof);
+  assert.equal(out.state, "settled");
+  assert.equal(base.transfers().length, 1);
+});
+
 test("the same signed payment sent twice at once is submitted once", async (t) => {
   const base = simulatedBase(USDC);
   // Both checks pass before either settles, so only the claim can stop a resubmit.

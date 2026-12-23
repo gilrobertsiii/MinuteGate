@@ -220,6 +220,18 @@ const has = (o: unknown, keys: string[]) =>
   !Array.isArray(o) &&
   Object.keys(o).length === keys.length &&
   keys.every((k) => Object.hasOwn(o, k));
+// Exactly the required keys, plus any of the optional ones as plain objects.
+const hasWith = (o: unknown, keys: string[], optional: string[]) =>
+  !!o &&
+  typeof o === "object" &&
+  !Array.isArray(o) &&
+  keys.every((k) => Object.hasOwn(o, k)) &&
+  Object.keys(o).every(
+    (k) =>
+      keys.includes(k) ||
+      (optional.includes(k) && isPlain((o as Record<string, unknown>)[k])),
+  );
+const isPlain = (v: unknown) => !!v && typeof v === "object" && !Array.isArray(v);
 // USDC has 6 decimals: one cent is 10,000 units.
 export const usdcUnits = (amountMinor: number) => (BigInt(amountMinor) * 10000n).toString();
 export function usdcAdapter(options: UsdcOptions): UsdcAdapter {
@@ -267,7 +279,9 @@ export function usdcAdapter(options: UsdcOptions): UsdcAdapter {
     }
     const a = p?.payload?.authorization;
     if (
-      !has(p, ["x402Version", "accepted", "payload"]) ||
+      // x402 v2 clients may also send `resource` and `extensions`. Neither
+      // is trusted: the signed binding in `accepted` names the attempt.
+      !hasWith(p, ["x402Version", "accepted", "payload"], ["resource", "extensions"]) ||
       p.x402Version !== 2 ||
       !has(p.payload, ["signature", "authorization"]) ||
       !has(a, ["from", "to", "value", "validAfter", "validBefore", "nonce"]) ||

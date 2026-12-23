@@ -18,6 +18,10 @@ export interface Settlement {
   currency: "USD";
   transactionId: string;
   settledAtMs: number;
+  // The attempt start key this payment was made for, when the provider can
+  // tell (a proof that carries it). Evidence naming another attempt's start
+  // key never settles this one.
+  startKey?: string;
 }
 export type Result = { status: Exclude<State, "settled"> } | Settlement;
 // MG-47: an authenticated provider event, after the adapter checked its

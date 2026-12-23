@@ -13,6 +13,7 @@ aliases and refuses mock startup and the test registry in production.
 | /client | Inspect, approve and retry a merchant-controlled offer |
 | /server | Construct a request-scoped service with trusted merchant configuration |
 | /adapters | Register server-side test providers and inspect capabilities |
+| /adapters/lightning | L402 invoices and preimage proofs on test networks (MG-43) |
 | /stores | Storage interface and additive SQL migrations |
 | /stores/sqlite | Local development with optional better-sqlite3 |
 | /stores/postgres | Host-supplied pg-compatible pool with transaction support |
@@ -75,8 +76,9 @@ The proposed PaymentService interface separates these operations:
 Quote issuance, retrieval, retention and test adapter dispatch shipped in
 Sprint 2. MG-41 adds durable attempt claims, scoped transaction uniqueness and
 settlement evidence (see docs/mg-41-attempts.md). MG-47 and MG-48 add signed
-provider events, the reconciliation worker and the receipt outbox. Actual
-adapters and refunds are MG-42/43/45/46/51. Dispatch is a low-level contract test facility,
+provider events, the reconciliation worker and the receipt outbox. MG-43 adds
+the Lightning L402 adapter for test networks (see docs/mg-43-lightning.md).
+The other adapters and refunds are MG-42/45/46/51. Dispatch is a low-level contract test facility,
 not an exactly-once collection mechanism. Only use synthetic, side-effect-free
 test actions until the durable orchestration exists.
 
@@ -92,7 +94,7 @@ retrying any collection. No new response format is imposed on v1 callers.
 Proof envelopes in the synthetic tests measure 705 ASCII bytes (L402 token
 and preimage) and 1200 (x402 test payload). The respective envelope budgets
 are 2048 and 8192 bytes, excluding header names and scheme. These are transport
-checks, not proof verification. Confirm provider sizes and intermediary limits
+checks; the Lightning adapter verifies L402 proofs itself (MG-43). Confirm provider sizes and intermediary limits
 before live use. Legacy parsing limits remain unchanged.
 
 ## Persistence and rollback

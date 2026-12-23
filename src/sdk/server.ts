@@ -108,6 +108,18 @@ export async function merchantService(
         state: attempt.state,
         receipt: await store.receipt(tenant, attempt.quoteId),
       };
+    // Evidence of a payment made for another attempt (a delayed proof from
+    // an earlier one) never settles this attempt, whose own offer may still
+    // be payable. The other attempt keeps its own path: reconciliation.
+    if (
+      (result.status === "settled" || result.status === "late") &&
+      result.startKey !== undefined &&
+      result.startKey !== attempt.startKey
+    )
+      return {
+        state: attempt.state,
+        receipt: await store.receipt(tenant, attempt.quoteId),
+      };
     return store.record(tenant, attempt.id, result, Date.now());
   }
   return {

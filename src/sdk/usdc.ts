@@ -327,6 +327,8 @@ export function usdcAdapter(options: UsdcOptions): UsdcAdapter {
     currency: "USD",
     transactionId: lower(t.transaction),
     settledAtMs: t.timestampMs,
+    // The attempt this payment was signed for (MG-43: never settles another).
+    startKey: r.startKey,
   });
   // Gate 8b: final only once the transfer is on chain, successful, to the
   // pinned recipient, for the exact amount (D3: final once included on Base).

@@ -173,10 +173,13 @@ test("gate 8a: Base mainnet and any other chain are never configured or advertis
 });
 
 test("settles once on chain; a replayed proof changes nothing", async (t) => {
-  const { svc, base, started } = await setup(t);
+  const { svc, base, started, usdc } = await setup(t);
   const { q, attempt, ch } = await started("k1");
   const proof = base.payer("fan").pay(ch.header);
   const first = await svc.verify(attempt.id, proof);
+  // The settlement names its attempt, so it can never settle another (MG-43).
+  const named = await usdc.actions.lookup!(q, attempt.startKey);
+  assert.equal(named.status === "settled" && named.startKey, attempt.startKey);
   assert.equal(first.state, "settled");
   assert.equal(first.receipt!.transactionId, base.transfers()[0].transaction);
   const again = await svc.verify(attempt.id, proof);

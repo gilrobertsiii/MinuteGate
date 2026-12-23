@@ -56,6 +56,9 @@ still arrive.
   for the exact amount. A facilitator's word alone is never enough. The
   transaction ID is the transaction hash, unique per quote and attempt (MG-41).
   Later reversals arrive as MG-47 events.
+- **Bound to its attempt:** each settlement names the start key it was signed
+  for (`Settlement.startKey`, MG-43), so the SDK never lets it settle another
+  attempt on the same quote.
 
 ## Timeout after submission
 

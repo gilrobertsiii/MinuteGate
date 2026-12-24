@@ -231,6 +231,70 @@ for (const engine of ["sqlite", "postgres"] as const) {
       const again = await first.begin(q2.quoteId, "wallet", "reuse-2");
       assert.equal((await first.verify(again.attempt.id, "p")).state, "settled");
 
+      // 3b. A legacy payeeRef-scoped row still unique-checks a later
+      // account-scoped write of the same transaction (USDC upgrade).
+      behaviour.card = settled("tx-upgrade");
+      const qLegacy = await first.issue(terms("upgrade-scope"), "upgrade-scope");
+      const legacyAttempt = await first.begin(qLegacy.quoteId, "card", "upgrade-scope");
+      assert.equal((await first.verify(legacyAttempt.attempt.id, "proof")).state, "settled");
+      const qWallet = await first.issue(terms("upgrade-scope-2"), "upgrade-scope-2");
+      const walletAttempt = await first.begin(qWallet.quoteId, "card", "upgrade-scope-2");
+      const scopedReplay = await a.record(
+        tenant,
+        walletAttempt.attempt.id,
+        {
+          status: "settled",
+          quoteId: qWallet.quoteId,
+          payeeRef: "acct_card",
+          amountMinor: 5500,
+          currency: "USD",
+          transactionId: "tx-upgrade",
+          settledAtMs: Date.now() - 1,
+          account: "wallet-canonical",
+        },
+        Date.now(),
+      );
+      assert.equal(scopedReplay.state, "rejected");
+      assert.equal(scopedReplay.receipt, null);
+      assert.equal(await count("mg_receipts", tenant, qWallet.quoteId), 0);
+      assert.equal(await count("mg_receipts", tenant, qLegacy.quoteId), 1);
+
+      // 3c. A legacy payeeRef-scoped row under a different alias still
+      // unique-checks an account-scoped write of the same rail + transaction.
+      const qAliasA = await first.issue(terms("cross-alias"), "cross-alias");
+      const aliasAttempt = await first.begin(qAliasA.quoteId, "card", "cross-alias");
+      const txCross = "tx-cross-alias";
+      await rawInsert(
+        "INSERT INTO mg_transactions (scope,tenant,quote_id,attempt_id,recorded_ms) VALUES (?,?,?,?,?)",
+        [
+          JSON.stringify(["demo", "card", "test", "acct_old", txCross]),
+          tenant,
+          qAliasA.quoteId,
+          aliasAttempt.attempt.id,
+          String(Date.now()),
+        ],
+      );
+      const qAliasB = await first.issue(terms("cross-alias-2"), "cross-alias-2");
+      const aliasBAttempt = await first.begin(qAliasB.quoteId, "card", "cross-alias-2");
+      const crossReplay = await a.record(
+        tenant,
+        aliasBAttempt.attempt.id,
+        {
+          status: "settled",
+          quoteId: qAliasB.quoteId,
+          payeeRef: "acct_card",
+          amountMinor: 5500,
+          currency: "USD",
+          transactionId: txCross,
+          settledAtMs: Date.now() - 1,
+          account: "wallet-canonical",
+        },
+        Date.now(),
+      );
+      assert.equal(crossReplay.state, "rejected");
+      assert.equal(crossReplay.receipt, null);
+      assert.equal(await count("mg_receipts", tenant, qAliasB.quoteId), 0);
+
       // 4. A timeout blocks every new payable attempt until reconciliation.
       const q5 = await first.issue(terms("timeout"), "timeout");
       const slow = await first.begin(q5.quoteId, "card", "slow");

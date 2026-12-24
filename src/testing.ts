@@ -14,3 +14,6 @@ export {
   compressedKey,
 } from "./sdk/lightning-sim.js";
 export type { SimulatedNode, InvoiceFields } from "./sdk/lightning-sim.js";
+// MG-46: simulated Base Sepolia chain, facilitator and payers.
+export { simulatedBase, RAW_PROVIDER_TEXT } from "./sdk/usdc-sim.js";
+export type { SimulatedBase, FacilitatorMode } from "./sdk/usdc-sim.js";

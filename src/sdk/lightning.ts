@@ -286,9 +286,27 @@ export function lightningAdapter(options: LightningOptions): LightningAdapter {
       signal: AbortSignal.timeout(fetchTimeoutMs),
     });
     if (!res.ok) throw new Error("Lightning Address unavailable");
-    const text = await res.text();
-    if (text.length > 65536) throw new Error("Response too large");
-    const body = JSON.parse(text);
+    if (!res.body) throw new Error("Invalid response");
+    // Fetch exposes decompressed bytes. Bound them before copying or decoding,
+    // regardless of Content-Length, for both metadata and invoice responses.
+    const bytes = Buffer.alloc(64 * 1024);
+    let size = 0;
+    const reader = res.body.getReader();
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value.byteLength > bytes.length - size) {
+          await reader.cancel().catch(() => {});
+          throw new Error("Response too large");
+        }
+        bytes.set(value, size);
+        size += value.byteLength;
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const body = JSON.parse(new TextDecoder().decode(bytes.subarray(0, size)));
     if (!body || typeof body !== "object" || Array.isArray(body))
       throw new Error("Invalid response");
     return body;

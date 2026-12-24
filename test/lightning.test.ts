@@ -400,6 +400,104 @@ test("invoice timeout, a payer who paid without a proof, and the fallback guard"
   assert.equal((await svc.initiate((await svc.begin(tq.quoteId, "lightning", "t2")).attempt.id)).state, "pending");
 });
 
+test("Lightning Address bounds both response streams before decoding JSON", async (t) => {
+  const host = simulatedLightningNode();
+  const metadata = JSON.stringify([["text/plain", "Parking é🙂"]]);
+  const pay = {
+    tag: "payRequest",
+    callback: "https://pay.host.example/cb/host7",
+    minSendable: 1000,
+    maxSendable: 100000000000,
+    metadata,
+  };
+  const { ln, quote } = await setup(t, {
+    node: undefined,
+    payees: {
+      "host-7-ln": { kind: "address", address: "host7@pay.host.example", pubkey: host.pubkey },
+    },
+  });
+  const limit = 64 * 1024;
+  const cases = [
+    { name: "below limit", bytes: 1024, chunkSize: 127, pending: true },
+    { name: "UTF-8 BOM", bytes: 1024, chunkSize: 127, pending: true, bom: true },
+    { name: "exact limit with split UTF-8", bytes: limit, chunkSize: 1, pending: true },
+    { name: "one byte over in one chunk", bytes: limit + 1, chunkSize: limit + 1 },
+    { name: "over limit despite Content-Length", bytes: limit + 8192, chunkSize: 4096, declaredLength: true },
+    { name: "UTF-8 bytes exceed limit, not character count", unicode: true, chunkSize: 4096 },
+    { name: "cancel failure still refuses response", bytes: limit + 8192, chunkSize: 4096, cancelFails: true },
+  ];
+  for (const stage of ["metadata", "invoice"]) {
+    for (const c of cases) {
+      await t.test(`${stage}: ${c.name}`, async () => {
+        let canceled = false;
+        let reads = 0;
+        let calls = 0;
+        let streamed: Response | undefined;
+        let expectedReads = 0;
+        t.mock.method(globalThis, "fetch", async (input: URL) => {
+          calls++;
+          const url = new URL(input);
+          const isMetadata = url.pathname.startsWith("/.well-known/");
+          const body = isMetadata ? pay : {
+            pr: host.hostInvoice({
+              amountMsat: BigInt(url.searchParams.get("amount")!),
+              expirySec: 600,
+              descriptionHash: createHash("sha256").update(metadata).digest(),
+            }),
+          };
+          if ((stage === "metadata") !== isMetadata) return Response.json(body);
+          const json = (c.bom ? "\uFEFF" : "") + JSON.stringify({
+            ...body, padding: c.unicode ? "é".repeat(33000) : "é🙂",
+          });
+          const bytes = Buffer.from(json + " ".repeat(c.bytes ? c.bytes - Buffer.byteLength(json) : 0));
+          if (c.bytes) assert.equal(bytes.length, c.bytes);
+          if (c.unicode) {
+            assert.ok(json.length <= limit);
+            assert.ok(bytes.length > limit);
+          }
+          // No prefetch: cancellation must stop reads at the first crossing chunk,
+          // rather than consume the rest of the body and check afterward.
+          expectedReads = Math.floor(limit / c.chunkSize) + 1;
+          let offset = 0;
+          streamed = new Response(new ReadableStream<Uint8Array>({
+            pull(controller) {
+              reads++;
+              if (offset === bytes.length) {
+                controller.close();
+                return;
+              }
+              const end = Math.min(offset + c.chunkSize, bytes.length);
+              controller.enqueue(bytes.subarray(offset, end));
+              offset = end;
+            },
+            cancel() {
+              canceled = true;
+              if (c.cancelFails) throw new Error("cancel failed");
+            },
+          }, { highWaterMark: 0 }), {
+            // A misleading declared length must not bypass the streaming limit.
+            headers: c.declaredLength ? { "Content-Length": "1" } : {},
+          });
+          return streamed;
+        });
+        const q = await quote();
+        const key = `${stage}-${c.name}`.replace(/[^a-zA-Z0-9-]/g, "-");
+        const result = await ln.actions.initiate!(q, key);
+        assert.equal(result.status, c.pending ? "pending" : "unavailable");
+        assert.equal(canceled, !c.pending);
+        assert.equal(streamed!.body!.locked, false);
+        assert.equal(calls, stage === "metadata" && !c.pending ? 1 : 2);
+        if (c.pending) {
+          assert.ok(await ln.challenge(key));
+        } else {
+          assert.equal(reads, expectedReads);
+          assert.equal(await ln.challenge(key), null);
+        }
+      });
+    }
+  }
+});
+
 test("Lightning Address payee: pinned key, metadata hash, same-host callback, D3 on a missing proof", async (t) => {
   let skew = 0;
   t.mock.method(Date, "now", () => realNow.call(Date) + skew);

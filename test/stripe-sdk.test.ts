@@ -9,6 +9,7 @@ import { merchantService } from "../src/sdk/server.js";
 import type { Quote } from "../src/sdk/core.js";
 import {
   fileSessionBook,
+  readStripeSession,
   stripeAdapter,
   stripeSandboxReader,
   type StripeOptions,
@@ -27,7 +28,7 @@ const cardOffer = {
   conversion: "identity",
 };
 function paidSession(q: Quote, startKey: string, id: string): StripeSession {
-  return {
+  return readStripeSession({
     id,
     livemode: false,
     mode: "payment",
@@ -44,6 +45,7 @@ function paidSession(q: Quote, startKey: string, id: string): StripeSession {
       status: "succeeded",
       amount_received: q.amountMinor,
       currency: "usd",
+      capture_method: "automatic",
       latest_charge: {
         id: "ch_" + id.slice(8),
         paid: true,
@@ -52,13 +54,14 @@ function paidSession(q: Quote, startKey: string, id: string): StripeSession {
         amount_captured: q.amountMinor,
         currency: "usd",
         refunded: false,
+        amount_refunded: 0,
         disputed: false,
         created: Math.floor(Date.now() / 1000) - 5,
         livemode: false,
         payment_method_details: { type: "card", card: { wallet: null } },
       },
     },
-  };
+  });
 }
 const openSession = (q: Quote, k: string, id: string): StripeSession => ({
   ...paidSession(q, k, id),
@@ -179,6 +182,13 @@ test("capture, refunds, disputes, wallets and card fallback", async (t) => {
   assert.equal((await check("uncaptured", (s) => (charge(s).captured = false))).state, "pending");
   assert.equal((await check("partial", (s) => (charge(s).amount_captured = 5000))).state, "pending");
   assert.equal((await check("refunded", (s) => (charge(s).refunded = true))).state, "rejected");
+  assert.equal(
+    (await check("partial_refund", (s) => {
+      charge(s).refunded = false;
+      charge(s).amount_refunded = 1;
+    })).state,
+    "rejected",
+  );
   assert.equal((await check("disputed", (s) => (charge(s).disputed = true))).state, "rejected");
   assert.equal((await check("livecharge", (s) => (charge(s).livemode = true))).state, "pending");
   assert.equal(
@@ -262,6 +272,68 @@ test("D1 timing: a 30-minute hold cannot start, 35 can, a resume always can", as
   assert.deepEqual(await card.importSession(ok.q, ok.attempt.startKey, ok.id), { ok: true, resumed: true });
 });
 
+test("a partial refund is never settled, on return or reconciliation, even before a receipt", async (t) => {
+  const { card, svc, started, sessions, set } = await setup(t);
+  const { q, attempt, id } = await started("partial-before-receipt");
+  assert.deepEqual(await card.importSession(q, attempt.startKey, id), { ok: true, resumed: false });
+  sessions.set(id, { account: ACCOUNT, session: paidSession(q, attempt.startKey, id) });
+  // Stripe still reports refunded false; some of the captured amount came back
+  // before we recorded a receipt.
+  set(id, (s) => {
+    const ch = s.payment_intent!.latest_charge!;
+    ch.refunded = false;
+    ch.amount_refunded = 1;
+  });
+  const returned = await svc.verify(attempt.id, id);
+  assert.equal(returned.state, "pending");
+  assert.equal(returned.receipt, null);
+  assert.equal(await svc.receipt(q.quoteId), null);
+  assert.equal((await svc.reconcile(attempt.id)).state, "rejected");
+  assert.equal(await svc.receipt(q.quoteId), null);
+});
+
+test("manual capture is rejected; automatic and automatic_async settle", async (t) => {
+  let skew = 0;
+  t.mock.method(Date, "now", () => realNow.call(Date) + skew);
+  const { card, svc, started, sessions, set } = await setup(t);
+  const check = async (key: string, change: (s: StripeSession) => void) => {
+    const { q, attempt, id } = await started(key);
+    await card.importSession(q, attempt.startKey, id);
+    sessions.set(id, { account: ACCOUNT, session: paidSession(q, attempt.startKey, id) });
+    set(id, change);
+    const returned = (await svc.verify(attempt.id, id)).state;
+    if (returned !== "pending") return { state: returned, q, attempt, id };
+    return { state: (await svc.reconcile(attempt.id)).state, q, attempt, id };
+  };
+  assert.equal((await check("automatic", () => {})).state, "settled");
+  assert.equal(
+    (await check("automatic_async", (s) => (s.payment_intent!.capture_method = "automatic_async"))).state,
+    "settled",
+  );
+  assert.equal(
+    (await check("manual", (s) => (s.payment_intent!.capture_method = "manual"))).state,
+    "rejected",
+  );
+  assert.equal(
+    (await check("deferred", (s) => (s.payment_intent!.capture_method = "deferred"))).state,
+    "rejected",
+  );
+  // Authorized inside the hold, captured after it: Charge.created is still
+  // the authorization time, so this would look on-time without the guard.
+  const late = await started("manual-late");
+  await card.importSession(late.q, late.attempt.startKey, late.id);
+  sessions.set(late.id, { account: ACCOUNT, session: paidSession(late.q, late.attempt.startKey, late.id) });
+  set(late.id, (s) => {
+    s.payment_intent!.capture_method = "manual";
+    s.payment_intent!.latest_charge!.created = Math.floor(Date.now() / 1000) - 5;
+  });
+  skew = late.q.expiresAtMs - realNow.call(Date) + 1000;
+  assert.equal((await svc.verify(late.attempt.id, late.id)).state, "pending");
+  assert.equal(await svc.receipt(late.q.quoteId), null);
+  assert.equal((await svc.reconcile(late.attempt.id)).state, "rejected");
+  assert.equal(await svc.receipt(late.q.quoteId), null);
+});
+
 test("one session serves one attempt, across a restarted worker", async (t) => {
   const { reader, started, dir } = await setup(t);
   const a = stripeAdapter({ account: ACCOUNT, reader, book: fileSessionBook(join(dir, "b")) });
@@ -299,6 +371,47 @@ test("the sandbox reader is read-only, test-keyed, pinned to the account and nev
   await assert.rejects(big.read("cs_test_1"), /too large/);
   const odd = stripeSandboxReader("sk_test_abc", ACCOUNT, (async () => Response.json([1])) as typeof fetch);
   await assert.rejects(odd.read("cs_test_1"), /not read/);
+  const charge = {
+    id: "ch_1",
+    paid: true,
+    captured: true,
+    status: "succeeded",
+    amount_captured: 5500,
+    currency: "usd",
+    refunded: false,
+    amount_refunded: 0,
+    disputed: false,
+    created: 1,
+    livemode: false,
+  };
+  const intent = {
+    id: "pi_1",
+    status: "succeeded",
+    amount_received: 5500,
+    currency: "usd",
+    capture_method: "automatic",
+    latest_charge: charge,
+  };
+  const body = { id: "cs_test_1", payment_intent: intent };
+  const shaped = stripeSandboxReader("sk_test_abc", ACCOUNT, (async () => Response.json(body)) as typeof fetch);
+  const got = await shaped.read("cs_test_1");
+  assert.equal(got.session.payment_intent?.capture_method, "automatic");
+  assert.equal(got.session.payment_intent?.latest_charge?.amount_refunded, 0);
+  assert.equal(readStripeSession(body).payment_intent?.capture_method, "automatic");
+  const partial = { ...body, payment_intent: { ...intent, latest_charge: { ...charge, amount_refunded: 1 } } };
+  assert.equal(readStripeSession(partial).payment_intent?.latest_charge?.amount_refunded, 1);
+  const manual = { ...body, payment_intent: { ...intent, capture_method: "manual" } };
+  assert.equal(readStripeSession(manual).payment_intent?.capture_method, "manual");
+  for (const [name, payload] of [
+    ["no_amount_refunded", { ...body, payment_intent: { ...intent, latest_charge: { ...charge, amount_refunded: undefined } } }],
+    ["negative_refund", { ...body, payment_intent: { ...intent, latest_charge: { ...charge, amount_refunded: -1 } } }],
+    ["no_capture_method", { ...body, payment_intent: { ...intent, capture_method: undefined } }],
+    ["capture_not_string", { ...body, payment_intent: { ...intent, capture_method: 1 } }],
+  ] as const) {
+    const bad = stripeSandboxReader("sk_test_abc", ACCOUNT, (async () => Response.json(payload)) as typeof fetch);
+    await assert.rejects(bad.read("cs_test_1"), /not read/, name);
+    assert.throws(() => readStripeSession(JSON.parse(JSON.stringify(payload))), /not read/, name);
+  }
   const saved = process.env.NODE_ENV;
   process.env.NODE_ENV = "production";
   try {

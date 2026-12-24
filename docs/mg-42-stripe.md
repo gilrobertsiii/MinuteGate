@@ -30,15 +30,26 @@ The session is read back as the configured account, and all of this must hold:
   binding (quote, start key and biller) matches. Currency USD, exact amount,
   and `expires_at` inside the hold.
 - **Status:** `status: complete` and `payment_status: paid`.
-- **Payment intent:** `succeeded`, with the exact amount received.
+- **Payment intent:** `succeeded`, with the exact amount received, and
+  `capture_method` of `automatic` or `automatic_async`.
 - **Latest charge:** paid, captured, succeeded, test mode, with the exact
-  amount captured.
+  amount captured, `refunded: false` and `amount_refunded: 0`.
 - **Method:** a card, plain or in an eligible wallet (Apple Pay by default).
 
 The transaction ID is the payment intent ID.
 
-A charge that is refunded or disputed is never reported as settled (`rejected`).
-D3 applies: FanParking approves every refund and owns disputes (MG-51).
+A charge that is refunded — fully (`refunded: true`) or partially
+(`amount_refunded > 0` while `refunded` stays false) — or disputed is never
+reported as settled (`rejected`). Missing or invalid `amount_refunded` is
+treated the same. D3 applies: FanParking approves every refund and owns
+disputes (MG-51).
+
+Manual or any other deferred capture (`capture_method` other than
+`automatic` / `automatic_async`) is `rejected`. Stripe's `Charge.created` is
+the authorization time for those sessions, not capture completion, so it is
+not used as `settledAtMs`. A payment authorized before the hold expired and
+captured after it would otherwise look on-time. Automatic capture is
+required so `Charge.created` is only used for automatic-capture charges.
 
 If the session is still open, or a card was declined and the payer can try
 another card (card fallback), the answer is `pending`. An expired session with
@@ -77,4 +88,7 @@ J3 evidence is claimed:
 `stripeSandboxReader(key, account)` accepts test keys only (`sk_test_` or
 `rk_test_`). It pins the account with `Stripe-Account`, only reads
 (`GET ...?expand[]=payment_intent.latest_charge`), refuses redirects, reads
-at most 256 KiB of response, and is refused in production.
+at most 256 KiB of response, and is refused in production. Before a session
+is returned, `readStripeSession` requires `capture_method` on a payment
+intent and a non-negative integer `amount_refunded` on a charge, so those
+fields cannot be dropped before the adapter evaluates the session.

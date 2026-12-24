@@ -18,10 +18,21 @@ export interface StripeCharge {
   amount_captured: number;
   currency: string;
   refunded: boolean;
+  // Partial refunds keep refunded false and set this above zero.
+  amount_refunded: number;
   disputed: boolean;
   created: number;
   livemode: boolean;
   payment_method_details?: { type: string; card?: { wallet?: { type: string } | null } };
+}
+export interface StripePaymentIntent {
+  id: string;
+  status: string;
+  amount_received: number;
+  currency: string;
+  // Only automatic capture: Charge.created is then the capture time.
+  capture_method: string;
+  latest_charge: StripeCharge | null;
 }
 export interface StripeSession {
   id: string;
@@ -35,13 +46,7 @@ export interface StripeSession {
   currency: string;
   amount_total: number;
   expires_at: number;
-  payment_intent: null | {
-    id: string;
-    status: string;
-    amount_received: number;
-    currency: string;
-    latest_charge: StripeCharge | null;
-  };
+  payment_intent: StripePaymentIntent | null;
 }
 // Reads a session, with its payment intent and latest charge, as the
 // configured account. Never writes.
@@ -139,6 +144,9 @@ export interface StripeAdapter extends Adapter {
 const SESSION = /^cs_test_[A-Za-z0-9_]{1,240}$/;
 const ACCOUNT = /^acct_[A-Za-z0-9]{1,64}$/;
 const MAX_SESSION_BYTES = 256 * 1024;
+function automaticCapture(method: string | undefined) {
+  return method === "automatic" || method === "automatic_async";
+}
 export function stripeAdapter(options: StripeOptions): StripeAdapter {
   if (isProduction()) throw new Error("Test providers disabled in production");
   const {
@@ -183,14 +191,26 @@ export function stripeAdapter(options: StripeOptions): StripeAdapter {
     const s = got.session;
     const pi = s.payment_intent;
     const ch = pi?.latest_charge ?? null;
-    // Refunded or disputed money is never reported as settled.
-    if (ch && (ch.refunded || ch.disputed)) return { status: "rejected" };
+    // Refunded (full or partial) or disputed money is never reported as settled.
+    // Stripe keeps refunded false on a partial refund and sets amount_refunded > 0.
+    if (
+      ch &&
+      (ch.refunded ||
+        ch.disputed ||
+        !Number.isSafeInteger(ch.amount_refunded) ||
+        ch.amount_refunded !== 0)
+    )
+      return { status: "rejected" };
+    // Charge.created is the authorization time for manual capture, not
+    // capture completion. Only automatic capture may settle on it.
+    if (pi && !automaticCapture(pi.capture_method)) return { status: "rejected" };
     const paid =
       s.status === "complete" &&
       s.payment_status === "paid" &&
       pi?.status === "succeeded" &&
       pi.currency === "usd" &&
       pi.amount_received === quote.amountMinor &&
+      automaticCapture(pi.capture_method) &&
       !!ch &&
       ch.livemode === false &&
       ch.paid &&
@@ -198,6 +218,7 @@ export function stripeAdapter(options: StripeOptions): StripeAdapter {
       ch.status === "succeeded" &&
       ch.currency === "usd" &&
       ch.amount_captured === quote.amountMinor &&
+      ch.amount_refunded === 0 &&
       Number.isSafeInteger(ch.created);
     if (paid) {
       const method = ch!.payment_method_details;
@@ -282,6 +303,27 @@ export function stripeAdapter(options: StripeOptions): StripeAdapter {
     },
   };
 }
+// Shape of a Checkout session with its expanded payment intent and charge.
+// Extra Stripe fields are ignored. capture_method and amount_refunded must
+// be present and typed so a partial refund or manual capture cannot be
+// dropped before evaluate sees them.
+export function readStripeSession(raw: unknown): StripeSession {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("Session not read");
+  const pi = (raw as { payment_intent?: unknown }).payment_intent;
+  if (pi != null) {
+    if (!pi || typeof pi !== "object" || Array.isArray(pi)) throw new Error("Session not read");
+    const intent = pi as { capture_method?: unknown; latest_charge?: unknown };
+    if (typeof intent.capture_method !== "string") throw new Error("Session not read");
+    const ch = intent.latest_charge;
+    if (ch != null) {
+      if (!ch || typeof ch !== "object" || Array.isArray(ch)) throw new Error("Session not read");
+      const refunded = (ch as { amount_refunded?: unknown }).amount_refunded;
+      if (!Number.isSafeInteger(refunded) || (refunded as number) < 0)
+        throw new Error("Session not read");
+    }
+  }
+  return raw as StripeSession;
+}
 // A read-only Stripe reader for a dedicated sandbox: test keys only, the
 // connected account pinned by header, no redirects.
 export function stripeSandboxReader(key: string, account: string, request: typeof fetch = fetch): StripeReader {
@@ -321,9 +363,7 @@ export function stripeSandboxReader(key: string, account: string, request: typeo
         body.releaseLock();
       }
       const session: unknown = JSON.parse(new TextDecoder().decode(bytes.subarray(0, size)));
-      if (!session || typeof session !== "object" || Array.isArray(session))
-        throw new Error("Session not read");
-      return { account, session: session as StripeSession };
+      return { account, session: readStripeSession(session) };
     },
   };
 }

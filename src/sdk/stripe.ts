@@ -30,7 +30,7 @@ export interface StripePaymentIntent {
   status: string;
   amount_received: number;
   currency: string;
-  // Only automatic capture: Charge.created is then the capture time.
+  // Only automatic capture may settle: Charge.created is then the capture time.
   capture_method: string;
   latest_charge: StripeCharge | null;
 }
@@ -147,6 +147,15 @@ const MAX_SESSION_BYTES = 256 * 1024;
 function automaticCapture(method: string | undefined) {
   return method === "automatic" || method === "automatic_async";
 }
+function capturable(status: string | undefined) {
+  return (
+    status === "requires_capture" ||
+    status === "requires_payment_method" ||
+    status === "requires_confirmation" ||
+    status === "requires_action" ||
+    status === "processing"
+  );
+}
 export function stripeAdapter(options: StripeOptions): StripeAdapter {
   if (isProduction()) throw new Error("Test providers disabled in production");
   const {
@@ -201,9 +210,6 @@ export function stripeAdapter(options: StripeOptions): StripeAdapter {
         ch.amount_refunded !== 0)
     )
       return { status: "rejected" };
-    // Charge.created is the authorization time for manual capture, not
-    // capture completion. Only automatic capture may settle on it.
-    if (pi && !automaticCapture(pi.capture_method)) return { status: "rejected" };
     const paid =
       s.status === "complete" &&
       s.payment_status === "paid" &&
@@ -236,6 +242,13 @@ export function stripeAdapter(options: StripeOptions): StripeAdapter {
         // The session's binding names this attempt's start key (checked above).
         startKey: r.startKey,
       };
+    }
+    // Manual or deferred capture never settles on Charge.created. While the
+    // session can still be paid or the intent captured, stay pending so a
+    // replacement collection cannot start. Once it is finished, reject.
+    if (pi && !automaticCapture(pi.capture_method)) {
+      if (s.status === "open" || capturable(pi.status)) return { status: "pending" };
+      return { status: "rejected" };
     }
     // Expired with no capture: nothing can be paid on this session any more.
     if (s.status === "expired") return { status: "declined" };

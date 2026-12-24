@@ -334,6 +334,82 @@ test("manual capture is rejected; automatic and automatic_async settle", async (
   assert.equal(await svc.receipt(late.q.quoteId), null);
 });
 
+test("a live manual-capture session stays pending and blocks a replacement", async (t) => {
+  const { card, svc, started, sessions, set } = await setup(t);
+  const hold = (
+    s: StripeSession,
+    status: string,
+    sessionStatus: "open" | "complete",
+  ) => {
+    s.status = sessionStatus;
+    s.payment_status = "unpaid";
+    const prior = s.payment_intent;
+    const ch = prior?.latest_charge;
+    s.payment_intent = {
+      id: prior?.id ?? "pi_" + s.id.slice(8),
+      status,
+      amount_received: 0,
+      currency: "usd",
+      capture_method: "manual",
+      latest_charge:
+        status === "requires_capture" && ch
+          ? { ...ch, captured: false, amount_captured: 0, paid: true, status: "succeeded" }
+          : null,
+    };
+  };
+  for (const [key, status, sessionStatus] of [
+    ["open", "requires_payment_method", "open"],
+    ["hold", "requires_capture", "complete"],
+    ["confirm", "requires_confirmation", "complete"],
+    ["action", "requires_action", "complete"],
+    ["processing", "processing", "complete"],
+  ] as const) {
+    const { q, attempt, id } = await started("manual-" + key);
+    await card.importSession(q, attempt.startKey, id);
+    if (sessionStatus === "complete")
+      sessions.set(id, { account: ACCOUNT, session: paidSession(q, attempt.startKey, id) });
+    set(id, (s) => hold(s, status, sessionStatus));
+    assert.equal((await svc.verify(attempt.id, id)).state, "pending", status);
+    assert.equal((await svc.reconcile(attempt.id)).state, "pending", status);
+    assert.equal(await svc.receipt(q.quoteId), null, status);
+    await assert.rejects(svc.begin(q.quoteId, "card", "replace-" + key), /unresolved/, status);
+  }
+  // Authorized, then the intent is canceled and the session expires: the
+  // attempt closes so a replacement can start. A later capture never settles.
+  const live = await started("manual-live");
+  await card.importSession(live.q, live.attempt.startKey, live.id);
+  sessions.set(live.id, { account: ACCOUNT, session: paidSession(live.q, live.attempt.startKey, live.id) });
+  set(live.id, (s) => hold(s, "requires_capture", "complete"));
+  assert.equal((await svc.reconcile(live.attempt.id)).state, "pending");
+  await assert.rejects(svc.begin(live.q.quoteId, "card", "replace-live"), /unresolved/);
+  set(live.id, (s) => {
+    s.status = "expired";
+    s.payment_status = "unpaid";
+    s.payment_intent!.status = "canceled";
+    s.payment_intent!.latest_charge = null;
+  });
+  assert.equal((await svc.reconcile(live.attempt.id)).state, "rejected");
+  assert.equal(await svc.receipt(live.q.quoteId), null);
+  const next = (await svc.begin(live.q.quoteId, "card", "after-cancel")).attempt;
+  assert.equal(next.state, "started");
+  const captured = await started("manual-captured-later");
+  await card.importSession(captured.q, captured.attempt.startKey, captured.id);
+  sessions.set(captured.id, {
+    account: ACCOUNT,
+    session: paidSession(captured.q, captured.attempt.startKey, captured.id),
+  });
+  set(captured.id, (s) => hold(s, "requires_capture", "complete"));
+  assert.equal((await svc.reconcile(captured.attempt.id)).state, "pending");
+  sessions.set(captured.id, {
+    account: ACCOUNT,
+    session: paidSession(captured.q, captured.attempt.startKey, captured.id),
+  });
+  set(captured.id, (s) => (s.payment_intent!.capture_method = "manual"));
+  assert.equal((await svc.verify(captured.attempt.id, captured.id)).state, "pending");
+  assert.equal((await svc.reconcile(captured.attempt.id)).state, "rejected");
+  assert.equal(await svc.receipt(captured.q.quoteId), null);
+});
+
 test("one session serves one attempt, across a restarted worker", async (t) => {
   const { reader, started, dir } = await setup(t);
   const a = stripeAdapter({ account: ACCOUNT, reader, book: fileSessionBook(join(dir, "b")) });

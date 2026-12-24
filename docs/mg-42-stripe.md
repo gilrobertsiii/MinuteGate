@@ -45,11 +45,19 @@ treated the same. D3 applies: FanParking approves every refund and owns
 disputes (MG-51).
 
 Manual or any other deferred capture (`capture_method` other than
-`automatic` / `automatic_async`) is `rejected`. Stripe's `Charge.created` is
-the authorization time for those sessions, not capture completion, so it is
-not used as `settledAtMs`. A payment authorized before the hold expired and
-captured after it would otherwise look on-time. Automatic capture is
-required so `Charge.created` is only used for automatic-capture charges.
+`automatic` / `automatic_async`) never settles: Stripe's `Charge.created`
+is the authorization time for those sessions, not capture completion, so it
+is not used as `settledAtMs`. A payment authorized before the hold expired
+and captured after it would otherwise look on-time.
+
+While the session is still `open`, or the payment intent is still capturable
+or in flight (`requires_capture`, `requires_payment_method`,
+`requires_confirmation`, `requires_action`, `processing`), the attempt stays
+`pending`. An open attempt blocks a replacement collection on the quote.
+`importSession` does not refuse these sessions: the merchant may already have
+created one. Once that session is no longer payable or capturable — a
+`complete` succeeded capture, `expired`, or `canceled` — reconciliation is
+`rejected`, never `settled`.
 
 If the session is still open, or a card was declined and the payer can try
 another card (card fallback), the answer is `pending`. An expired session with

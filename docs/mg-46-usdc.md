@@ -70,8 +70,15 @@ question YAR-909 left open:
 - **Found:** settled, with the original transaction.
 - **Not found while the authorization can still run:** pending. The MG-41
   guard keeps every new attempt blocked.
-- **Not found after `validBefore`:** declined. The authorization can no longer
-  execute, so a new attempt is safe.
+- **Chain-read / RPC error:** unavailable, even after `validBefore`. A thrown
+  read is not "not found"; declining would lift the open-attempt guard while
+  the original transfer might still confirm.
+- **Confirmed not found after `validBefore`:** declined. The authorization can
+  no longer execute, so a new attempt is safe.
+- **One authorization, one checkout:** `(network, asset, sender, nonce)` is
+  claimed for a single attempt. Two equal-price checkouts whose `payeeRef`
+  values alias the same wallet cannot both take a receipt from one transfer.
+  Store uniqueness for a USDC settlement keys on that wallet, not the alias.
 
 When the payment window closes with no settlement claimed, reconciliation
 closes the claim, so a late proof is refused.

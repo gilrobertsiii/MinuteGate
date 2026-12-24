@@ -152,19 +152,27 @@ export const migrations = [
 const evidence = [...records, "transactions", "compensations"] as const;
 const openList = openStates.map((s) => "'" + s + "'").join(",");
 // Scope provider transactions by environment, provider, network and account.
+// `account`, when the adapter supplies a canonical recipient (a USDC wallet),
+// replaces payeeRef so aliases of one wallet cannot both claim one transfer.
 export function transactionScope(
   quote: Quote,
   method: string,
   transactionId: string,
+  account?: string,
 ) {
   const d = select(quote, method, 0);
   return JSON.stringify([
     quote.environment,
     d.method,
     d.network,
-    d.payeeRef,
+    account ?? d.payeeRef,
     transactionId,
   ]);
+}
+function accountOf(result: Settlement) {
+  return typeof result.account === "string" && result.account
+    ? result.account
+    : undefined;
 }
 export async function migrate(query: Query) {
   for (const step of migrations) for (const sql of step) await query(sql);
@@ -358,7 +366,14 @@ export function createStore(tx: Transaction): Store {
         if (!(await claimEvent(query, tenant, attempt, eventKey, "reversed", nowMs)))
           return { ...(await outcomeOf(query, tenant, attempt, attempt.state)), duplicate: true };
         const quote = (await loadQuote(query, tenant, attempt.quoteId))!;
-        const id = settlementKey(transactionScope(quote, attempt.method, result.transactionId));
+        const id = settlementKey(
+          transactionScope(
+            quote,
+            attempt.method,
+            result.transactionId,
+            accountOf(result),
+          ),
+        );
         const [row] = await query(
           "SELECT id FROM mg_settlements WHERE tenant=? AND id=?",
           [tenant, id],
@@ -673,7 +688,12 @@ async function apply(
     return outcomeOf(query, tenant, attempt, result.status);
   }
   const quote = (await loadQuote(query, tenant, attempt.quoteId))!;
-  const scope = transactionScope(quote, attempt.method, result.transactionId);
+  const scope = transactionScope(
+    quote,
+    attempt.method,
+    result.transactionId,
+    accountOf(result),
+  );
   await query(
     `INSERT INTO mg_transactions (scope,tenant,quote_id,attempt_id,recorded_ms)
     VALUES (?,?,?,?,?) ON CONFLICT (scope) DO NOTHING`,

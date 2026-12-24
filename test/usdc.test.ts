@@ -4,9 +4,10 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sqliteStore } from "../src/sdk/sqlite.js";
+import { transactionScope } from "../src/sdk/store.js";
 import { Registry } from "../src/sdk/adapters.js";
 import { merchantService } from "../src/sdk/server.js";
-import { readQuote, type Destination } from "../src/sdk/core.js";
+import { openStates, readQuote, type Destination, type Quote } from "../src/sdk/core.js";
 import { lightningAdapter } from "../src/sdk/lightning.js";
 import {
   BASE_SEPOLIA,
@@ -442,4 +443,239 @@ test("gate 8b: a chain transfer to another recipient or for another amount never
     assert.notEqual(out.state, "settled", JSON.stringify(change));
     assert.equal(await svc.receipt(q.quoteId), null);
   }
+});
+
+const ALIAS_A = "host-7-base";
+const ALIAS_B = "host-8-base";
+function quoteWithPayee(payeeRef: string, method = "usdc"): Quote {
+  return readQuote({
+    version: "0.2",
+    quoteId: "mg_" + payeeRef.replaceAll("-", ""),
+    billerId: "parking-test",
+    environment: "demo",
+    resourceId: "scope-" + payeeRef,
+    amountMinor: 5500,
+    currency: "USD",
+    expiresAtMs: Date.now() + 60000,
+    retryUrl: "https://parking.example/checkouts/scope",
+    offers: [
+      {
+        method,
+        payeeRef,
+        network: method === "usdc" ? "base-test" : "test",
+        asset: method === "usdc" ? "USDC" : "USD",
+        conversion: method === "usdc" ? "usd-1-1" : "identity",
+      },
+    ],
+  });
+}
+async function aliasPair(t: import("node:test").TestContext, race = false) {
+  const dir = mkdtempSync(join(tmpdir(), "mg-usdc-alias-"));
+  const store = await sqliteStore(join(dir, "merchant.sqlite"));
+  t.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true });
+  });
+  const base = simulatedBase(USDC);
+  const book = memoryUsdcBook();
+  // x402 verify checks the signature; nonce consumption is a settle/on-chain
+  // fact. A facilitator may still call an already-executed authorization valid.
+  let arrived = 0;
+  let release!: () => void;
+  const gate = race ? new Promise<void>((ok) => (release = ok)) : null;
+  const facilitator = {
+    async verify(p: PaymentPayload, r: PaymentRequirements) {
+      const v = await base.facilitator.verify(p, r);
+      let out = v;
+      if (!v.isValid) {
+        const a = p.payload.authorization;
+        const used = await base.chain.authorization(p.accepted.asset, a.from, a.nonce);
+        if (
+          used?.success &&
+          used.to.toLowerCase() === a.to.toLowerCase() &&
+          used.value === a.value
+        )
+          out = { isValid: true, payer: a.from };
+      }
+      if (gate) {
+        if (++arrived === 2) release();
+        await gate;
+      }
+      return out;
+    },
+    settle: (p: PaymentPayload, r: PaymentRequirements) => base.facilitator.settle(p, r),
+  };
+  const usdc = usdcAdapter({
+    network: BASE_SEPOLIA,
+    asset: USDC,
+    secret: SECRET,
+    payees: { [ALIAS_A]: HOST, [ALIAS_B]: HOST },
+    facilitator,
+    chain: base.chain,
+    book,
+  });
+  const registry = new Registry([usdc]);
+  const connect = (payeeRef: string) =>
+    merchantService(
+      async () => ({
+        billerId: "parking-test",
+        environment: "demo",
+        retryBase: "https://parking.example/checkouts/",
+        destinations: [{ ...usdcOffer, payeeRef }],
+      }),
+      store,
+      registry,
+      100,
+      { providerTimeoutMs: 2000, reconcileBaseMs: 1, maxReconcileRetries: 3 },
+    );
+  const svcA = await connect(ALIAS_A);
+  const svcB = await connect(ALIAS_B);
+  async function start(svc: Awaited<ReturnType<typeof connect>>, key: string) {
+    const q = await svc.issue(
+      {
+        resourceId: "checkout-" + key,
+        currency: "USD",
+        amountMinor: 5500,
+        expiresAtMs: Date.now() + 30 * 60000,
+      },
+      "issue-" + key,
+    );
+    const { attempt } = await svc.begin(q.quoteId, "usdc", key);
+    assert.equal((await svc.initiate(attempt.id)).state, "pending");
+    const ch = (await usdc.challenge(attempt.startKey))!;
+    return { q, attempt, ch };
+  }
+  const replay = (header: string, original: PaymentPayload) =>
+    base.payer("fan").pay(header, (p) => {
+      p.payload.authorization = { ...original.payload.authorization };
+    });
+  return { base, usdc, svcA, svcB, start, replay };
+}
+
+test("transaction uniqueness keys USDC by recipient wallet, not payeeRef alias", () => {
+  const wallet = HOST.toLowerCase();
+  const a = quoteWithPayee(ALIAS_A);
+  const b = quoteWithPayee(ALIAS_B);
+  const tx = "0x" + "ab".repeat(32);
+  const scope = transactionScope as (
+    quote: Quote,
+    method: string,
+    transactionId: string,
+    account?: string,
+  ) => string;
+  assert.equal(scope(a, "usdc", tx, wallet), scope(b, "usdc", tx, wallet));
+  assert.notEqual(transactionScope(a, "usdc", tx), transactionScope(b, "usdc", tx));
+  const cardA = quoteWithPayee("acct_one", "card");
+  const cardB = quoteWithPayee("acct_two", "card");
+  assert.notEqual(transactionScope(cardA, "card", "pi_1"), transactionScope(cardB, "card", "pi_1"));
+});
+
+test("one signed authorization cannot pay two equal-price checkouts that alias the same wallet", async (t) => {
+  // Vercel Security Review 01MAJXWEQM2TR1VRZA8PA396XE / MinuteGate/3.
+  const { base, svcA, svcB, start, replay } = await aliasPair(t);
+  const first = await start(svcA, "k-alias-1");
+  const second = await start(svcB, "k-alias-2");
+  assert.equal(first.ch.body.accepts[0].payTo, second.ch.body.accepts[0].payTo);
+  assert.equal(first.ch.body.accepts[0].amount, second.ch.body.accepts[0].amount);
+  assert.notEqual(first.q.offers[0].payeeRef, second.q.offers[0].payeeRef);
+  const paid = base.payer("fan").pay(first.ch.header);
+  const original = decodeHeader(paid) as PaymentPayload;
+  const stolen = replay(second.ch.header, original);
+
+  const won = await svcA.verify(first.attempt.id, paid);
+  assert.equal(won.state, "settled");
+  assert.ok(await svcA.receipt(first.q.quoteId));
+  const replayed = await svcB.verify(second.attempt.id, stolen);
+  assert.notEqual(replayed.state, "settled");
+  assert.equal(await svcB.receipt(second.q.quoteId), null);
+  const looked = await svcB.reconcile(second.attempt.id);
+  assert.notEqual(looked.state, "settled");
+  assert.equal(await svcB.receipt(second.q.quoteId), null);
+  assert.equal(base.transfers().length, 1);
+  assert.equal(await svcA.compensation(first.q.quoteId), null);
+});
+
+test("a racing replay of one authorization onto a payee alias cannot mark both checkouts paid", async (t) => {
+  // Vercel Security Review 01MAJXWEQM2TR1VRZA8PA396XE concurrent race.
+  const { base, svcA, svcB, start, replay } = await aliasPair(t, true);
+  const first = await start(svcA, "k-race-1");
+  const second = await start(svcB, "k-race-2");
+  const paid = base.payer("fan").pay(first.ch.header);
+  const stolen = replay(second.ch.header, decodeHeader(paid) as PaymentPayload);
+  const [x, y] = await Promise.all([
+    svcA.verify(first.attempt.id, paid),
+    svcB.verify(second.attempt.id, stolen),
+  ]);
+  const states = [x.state, y.state];
+  assert.equal(states.filter((s) => s === "settled").length, 1);
+  const receipts = [await svcA.receipt(first.q.quoteId), await svcB.receipt(second.q.quoteId)];
+  assert.equal(receipts.filter(Boolean).length, 1);
+  assert.equal(base.transfers().length, 1);
+  await svcA.reconcile(first.attempt.id);
+  await svcB.reconcile(second.attempt.id);
+  assert.equal(
+    [await svcA.receipt(first.q.quoteId), await svcB.receipt(second.q.quoteId)].filter(Boolean).length,
+    1,
+  );
+});
+
+test("a chain-read error does not decline after validBefore or release the open attempt", async (t) => {
+  // Vercel Security Review 01MAHTH1K6TC33QDSYSH2CVCP4 / MinuteGate/2.
+  let skew = 0;
+  t.mock.method(Date, "now", () => realNow.call(Date) + skew);
+  const base = simulatedBase(USDC);
+  let fail = false;
+  const chain = {
+    network: BASE_SEPOLIA,
+    async authorization(asset: string, from: string, nonce: string) {
+      if (fail) throw new Error(RAW_PROVIDER_TEXT);
+      return base.chain.authorization(asset, from, nonce);
+    },
+  };
+  const { svc, started } = await setup(t, { facilitator: base.facilitator, chain });
+  base.facilitator.mode = "lose-response";
+  const lost = await started("k-rpc");
+  const proof = base.payer("fan").pay(lost.ch.header);
+  assert.equal((await svc.verify(lost.attempt.id, proof)).state, "unavailable");
+  assert.equal(base.transfers().length, 1);
+
+  fail = true;
+  const before = await svc.reconcile(lost.attempt.id);
+  assert.notEqual(before.state, "declined");
+  assert.ok(openStates.includes(before.state));
+  assert.equal(leaks(before), false);
+  await assert.rejects(svc.begin(lost.q.quoteId, "usdc", "k-rpc-again"), /unresolved/);
+
+  const until =
+    Number((decodeHeader(proof) as PaymentPayload).payload.authorization.validBefore) * 1000;
+  skew = until - realNow.call(Date) + 1000;
+  const after = await svc.reconcile(lost.attempt.id);
+  assert.notEqual(after.state, "declined");
+  assert.ok(openStates.includes(after.state));
+  assert.equal(leaks(after), false);
+  await assert.rejects(svc.begin(lost.q.quoteId, "usdc", "k-rpc-later"), /unresolved/);
+
+  fail = false;
+  const found = await svc.reconcile(lost.attempt.id);
+  assert.equal(found.state, "settled");
+  assert.equal(found.receipt!.transactionId, base.transfers()[0].transaction);
+  assert.equal(base.transfers().length, 1);
+  const retried = await svc.begin(lost.q.quoteId, "usdc", "k-rpc-done");
+  assert.deepEqual(retried.receipt, found.receipt);
+});
+
+test("a confirmed missing transfer after validBefore is still declined", async (t) => {
+  let skew = 0;
+  t.mock.method(Date, "now", () => realNow.call(Date) + skew);
+  const { svc, base, started } = await setup(t);
+  base.facilitator.mode = "fail-before";
+  const never = await started("k-absent");
+  const proof = base.payer("fan").pay(never.ch.header);
+  assert.equal((await svc.verify(never.attempt.id, proof)).state, "unavailable");
+  const until =
+    Number((decodeHeader(proof) as PaymentPayload).payload.authorization.validBefore) * 1000;
+  skew = until - realNow.call(Date) + 1000;
+  assert.equal((await svc.reconcile(never.attempt.id)).state, "declined");
+  await svc.begin(never.q.quoteId, "usdc", "k-absent-next");
+  assert.equal(base.transfers().length, 0);
 });

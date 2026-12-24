@@ -22,6 +22,10 @@ export interface Settlement {
   // tell (a proof that carries it). Evidence naming another attempt's start
   // key never settles this one.
   startKey?: string;
+  // Canonical provider account. For USDC this is the normalized recipient
+  // wallet, so two payeeRef aliases of one address cannot both take a receipt
+  // from the same transfer. When omitted, uniqueness stays on payeeRef.
+  account?: string;
 }
 export type Result = { status: Exclude<State, "settled"> } | Settlement;
 // MG-47: an authenticated provider event, after the adapter checked its

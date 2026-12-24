@@ -15,6 +15,8 @@ import { type Adapter, type Result } from "./adapters.js";
 //   8d  no raw provider error text: facilitator and chain errors become
 //       statuses and fixed problem codes, never their messages.
 // The YAR-227 double-settle race is closed by one settlement claim per attempt.
+// Each (network, asset, sender, nonce) is claimed for one attempt, so a payee
+// alias of the same wallet cannot spend the same authorization twice.
 export const BASE_SEPOLIA = "eip155:84532";
 const allowedChains: readonly string[] = [BASE_SEPOLIA];
 // The offer network names that map to Base Sepolia.
@@ -103,6 +105,10 @@ export interface UsdcBook {
   claim(startKey: string, claim: SettleClaim): Promise<Entry<SettleClaim>>;
   claimOf(startKey: string): Promise<Entry<SettleClaim> | null>;
   closeClaims(startKey: string): Promise<Entry<SettleClaim>>;
+  // First start key to claim (network, asset, sender, nonce) wins. A second
+  // checkout cannot settle or look up the same signed authorization, even when
+  // its payeeRef is only an alias of the same recipient wallet.
+  claimAuthorization(slot: string, startKey: string): Promise<string>;
 }
 function exclusive<T>() {
   const rows = new Map<string, Entry<T>>();
@@ -117,6 +123,7 @@ function exclusive<T>() {
 export function memoryUsdcBook(): UsdcBook {
   const records = exclusive<ChallengeRecord>();
   const claims = exclusive<SettleClaim>();
+  const auths = exclusive<string>();
   return {
     get: records.get,
     put: (r) => records.put(r.startKey, r),
@@ -124,6 +131,10 @@ export function memoryUsdcBook(): UsdcBook {
     claim: (k, c) => claims.put(k, c),
     claimOf: claims.get,
     closeClaims: (k) => claims.put(k, "void"),
+    async claimAuthorization(slot, startKey) {
+      const owned = await auths.put(slot, startKey);
+      return owned === "void" ? startKey : owned;
+    },
   };
 }
 // One exclusively created file per start key and kind, shared across processes.
@@ -148,6 +159,8 @@ export function fileUsdcBook(dir: string): UsdcBook {
     }
     return read<T>(p)!;
   };
+  const authFile = (slot: string) =>
+    join(dir, createHash("sha256").update("usdc-auth|" + slot).digest("hex") + ".auth");
   return {
     get: async (k) => read(path(k, ".json")),
     put: async (r) => create(path(r.startKey, ".json"), r),
@@ -155,6 +168,10 @@ export function fileUsdcBook(dir: string): UsdcBook {
     claim: async (k, c) => create(path(k, ".settle"), c),
     claimOf: async (k) => read(path(k, ".settle")),
     closeClaims: async (k) => create<SettleClaim>(path(k, ".settle"), "void"),
+    async claimAuthorization(slot, startKey) {
+      const owned = create(authFile(slot), startKey);
+      return owned === "void" ? startKey : owned;
+    },
   };
 }
 export interface UsdcOptions {
@@ -343,15 +360,42 @@ export function usdcAdapter(options: UsdcOptions): UsdcAdapter {
     settledAtMs: t.timestampMs,
     // The attempt this payment was signed for (MG-43: never settles another).
     startKey: r.startKey,
+    account: lower(r.requirements.payTo),
   });
+  type ChainView =
+    | { kind: "paid"; result: Result }
+    | { kind: "none" }
+    | { kind: "error" };
+  function credit(view: ChainView, ifNone: Result): Result {
+    switch (view.kind) {
+      case "paid":
+        return view.result;
+      case "none":
+        return ifNone;
+      case "error":
+        return { status: "unavailable" };
+      default: {
+        const _never: never = view;
+        return _never;
+      }
+    }
+  }
+  const authSlot = (from: string, nonce: string) =>
+    canonical([network, lower(asset), lower(from), lower(nonce)]);
   // Gate 8b: final only once the transfer is on chain, successful, to the
   // pinned recipient, for the exact amount (D3: final once included on Base).
-  async function onChain(quote: Quote, r: ChallengeRecord, c: SettleClaim, tx?: string) {
+  // A thrown chain read is not "not found": callers must keep the attempt open.
+  async function onChain(
+    quote: Quote,
+    r: ChallengeRecord,
+    c: SettleClaim,
+    tx?: string,
+  ): Promise<ChainView> {
     let t: ChainTransfer | null;
     try {
       t = await chain.authorization(r.requirements.asset, c.from, c.nonce);
     } catch {
-      return null;
+      return { kind: "error" };
     }
     if (
       !t ||
@@ -362,8 +406,8 @@ export function usdcAdapter(options: UsdcOptions): UsdcAdapter {
       t.value !== r.requirements.amount ||
       !Number.isSafeInteger(t.timestampMs)
     )
-      return null;
-    return settled(quote, r, t);
+      return { kind: "none" };
+    return { kind: "paid", result: settled(quote, r, t) };
   }
   return {
     method: "usdc",
@@ -427,11 +471,16 @@ export function usdcAdapter(options: UsdcOptions): UsdcAdapter {
           validBeforeMs: Number(a.validBefore) * 1000,
           digest: createHash("sha256").update(canonical(payment)).digest("hex"),
         };
+        const owner = await book.claimAuthorization(
+          authSlot(claim.from, claim.nonce),
+          record.startKey,
+        );
+        if (owner !== record.startKey) return { status: "rejected" };
         const won = await book.claim(record.startKey, claim);
         if (won === "void") return { status: "declined" };
         // Lost the claim (a replay, or another signed payment): never submit.
         if (won.id !== claim.id)
-          return (await onChain(quote, record, won)) ?? { status: "pending" };
+          return credit(await onChain(quote, record, won), { status: "pending" });
         let res: SettleResponse;
         try {
           res = await facilitator.settle(payment, record.requirements);
@@ -440,8 +489,10 @@ export function usdcAdapter(options: UsdcOptions): UsdcAdapter {
           return { status: "unavailable" };
         }
         if (!res?.success || res.network !== network || !HEX32.test(res.transaction ?? ""))
-          return (await onChain(quote, record, won)) ?? { status: "pending" };
-        return (await onChain(quote, record, won, res.transaction)) ?? { status: "pending" };
+          return credit(await onChain(quote, record, won), { status: "pending" });
+        return credit(await onChain(quote, record, won, res.transaction), {
+          status: "pending",
+        });
       },
       async lookup(quote, startKey) {
         let r = await book.get(startKey);
@@ -452,10 +503,14 @@ export function usdcAdapter(options: UsdcOptions): UsdcAdapter {
         if (!c && Date.now() >= r.expiresAtMs) c = await book.closeClaims(startKey);
         if (!c) return { status: "pending" };
         if (c === "void") return { status: "declined" };
-        const found = await onChain(quote, r, c);
-        if (found) return found;
-        // The authorization can no longer execute after validBefore.
-        return Date.now() < c.validBeforeMs ? { status: "pending" } : { status: "declined" };
+        const owner = await book.claimAuthorization(authSlot(c.from, c.nonce), startKey);
+        if (owner !== startKey) return { status: "rejected" };
+        // A chain-read error is not "not found": keep the attempt open even
+        // after validBefore. Only a successful read that finds nothing declines.
+        return credit(
+          await onChain(quote, r, c),
+          Date.now() < c.validBeforeMs ? { status: "pending" } : { status: "declined" },
+        );
       },
     },
     async challenge(startKey) {

@@ -56,9 +56,14 @@ or in flight (`requires_capture`, `requires_payment_method`,
 `requires_confirmation`, `requires_action`, `processing`), the attempt stays
 `pending`. An open attempt blocks a replacement collection on the quote.
 `importSession` does not refuse these sessions: the merchant may already have
-created one. Once that session is no longer payable or capturable — a
-`complete` succeeded capture, `expired`, or `canceled` — reconciliation is
-`rejected`, never `settled`.
+created one.
+
+If money was captured on a manual-capture intent (the intent `succeeded`, or
+any amount was received or captured), the attempt also stays `pending`, never
+`settled`. Closing it would let a replacement collection charge the payer
+again, so reconciliation hands it to operator review after its retries
+(Gil, Dec 24). Only a finished intent with nothing captured, for example
+`canceled` or `expired` with no capture, is `rejected`.
 
 If the session is still open, or a card was declined and the payer can try
 another card (card fallback), the answer is `pending`. For automatic capture,

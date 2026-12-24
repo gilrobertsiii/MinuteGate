@@ -147,6 +147,15 @@ const MAX_SESSION_BYTES = 256 * 1024;
 function automaticCapture(method: string | undefined) {
   return method === "automatic" || method === "automatic_async";
 }
+// Any sign that money moved on this intent.
+function taken(pi: StripePaymentIntent) {
+  const ch = pi.latest_charge;
+  return (
+    pi.status === "succeeded" ||
+    pi.amount_received !== 0 ||
+    (!!ch && (ch.captured || ch.amount_captured !== 0))
+  );
+}
 function capturable(status: string | undefined) {
   return (
     status === "requires_capture" ||
@@ -245,9 +254,13 @@ export function stripeAdapter(options: StripeOptions): StripeAdapter {
     }
     // Manual or deferred capture never settles on Charge.created. While the
     // session can still be paid or the intent captured, stay pending so a
-    // replacement collection cannot start. Once it is finished, reject.
+    // replacement collection cannot start. Money already captured also stays
+    // pending (Gil, Dec 24): closing the attempt would let the payer be
+    // charged twice, so reconciliation hands it to operator review instead.
+    // Only a finished intent with nothing captured is rejected.
     if (pi && !automaticCapture(pi.capture_method)) {
       if (s.status === "open" || capturable(pi.status)) return { status: "pending" };
+      if (taken(pi)) return { status: "pending" };
       return { status: "rejected" };
     }
     // Expired with no capture: nothing can be paid on this session any more.

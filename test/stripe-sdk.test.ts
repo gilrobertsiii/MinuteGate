@@ -312,11 +312,11 @@ test("manual capture never settles and never closes while payable; automatic and
   );
   assert.equal(
     (await check("manual", (s) => (s.payment_intent!.capture_method = "manual"))).state,
-    "rejected",
+    "pending",
   );
   assert.equal(
     (await check("deferred", (s) => (s.payment_intent!.capture_method = "deferred"))).state,
-    "rejected",
+    "pending",
   );
   // Authorized but not yet captured: still capturable, so the attempt stays
   // open and no replacement collection can start on the quote.
@@ -334,6 +334,7 @@ test("manual capture never settles and never closes while payable; automatic and
     s.status = "expired";
     s.payment_status = "unpaid";
     s.payment_intent!.status = "canceled";
+    s.payment_intent!.amount_received = 0;
     Object.assign(s.payment_intent!.latest_charge!, { captured: false, amount_captured: 0 });
   });
   assert.equal(lapsed.state, "rejected");
@@ -349,8 +350,10 @@ test("manual capture never settles and never closes while payable; automatic and
   skew = late.q.expiresAtMs - realNow.call(Date) + 1000;
   assert.equal((await svc.verify(late.attempt.id, late.id)).state, "pending");
   assert.equal(await svc.receipt(late.q.quoteId), null);
-  assert.equal((await svc.reconcile(late.attempt.id)).state, "rejected");
+  // Captured: never settled, but held open for an operator, not closed.
+  assert.equal((await svc.reconcile(late.attempt.id)).state, "pending");
   assert.equal(await svc.receipt(late.q.quoteId), null);
+  await assert.rejects(svc.begin(late.q.quoteId, "card", "manual-late-2"), /unresolved/);
 });
 
 test("a live manual-capture session stays pending and blocks a replacement", async (t) => {
@@ -425,8 +428,11 @@ test("a live manual-capture session stays pending and blocks a replacement", asy
   });
   set(captured.id, (s) => (s.payment_intent!.capture_method = "manual"));
   assert.equal((await svc.verify(captured.attempt.id, captured.id)).state, "pending");
-  assert.equal((await svc.reconcile(captured.attempt.id)).state, "rejected");
+  // The payer's money was captured: the attempt stays open for operator
+  // review, so no replacement can charge them again.
+  assert.equal((await svc.reconcile(captured.attempt.id)).state, "pending");
   assert.equal(await svc.receipt(captured.q.quoteId), null);
+  await assert.rejects(svc.begin(captured.q.quoteId, "card", "after-capture"), /unresolved/);
 });
 
 test("one session serves one attempt, across a restarted worker", async (t) => {

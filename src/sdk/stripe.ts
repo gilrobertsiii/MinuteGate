@@ -138,6 +138,7 @@ export interface StripeAdapter extends Adapter {
 }
 const SESSION = /^cs_test_[A-Za-z0-9_]{1,240}$/;
 const ACCOUNT = /^acct_[A-Za-z0-9]{1,64}$/;
+const MAX_SESSION_BYTES = 256 * 1024;
 export function stripeAdapter(options: StripeOptions): StripeAdapter {
   if (isProduction()) throw new Error("Test providers disabled in production");
   const {
@@ -293,8 +294,30 @@ export function stripeSandboxReader(key: string, account: string, request: typeo
         redirect: "error",
         signal: AbortSignal.timeout(10000),
       });
-      if (!res.ok) throw new Error("Session not read");
-      return { account, session: (await res.json()) as StripeSession };
+      if (!res.ok || !res.body) throw new Error("Session not read");
+      // Bound the decompressed bytes before decoding, whatever Content-Length
+      // says. A session with its expanded payment intent and charge is a few KB.
+      const bytes = Buffer.alloc(MAX_SESSION_BYTES);
+      let size = 0;
+      const body = res.body.getReader();
+      try {
+        for (;;) {
+          const { done, value } = await body.read();
+          if (done) break;
+          if (value.byteLength > bytes.length - size) {
+            await body.cancel().catch(() => {});
+            throw new Error("Session response too large");
+          }
+          bytes.set(value, size);
+          size += value.byteLength;
+        }
+      } finally {
+        body.releaseLock();
+      }
+      const session: unknown = JSON.parse(new TextDecoder().decode(bytes.subarray(0, size)));
+      if (!session || typeof session !== "object" || Array.isArray(session))
+        throw new Error("Session not read");
+      return { account, session: session as StripeSession };
     },
   };
 }

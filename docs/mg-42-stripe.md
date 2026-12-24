@@ -70,5 +70,5 @@ J3 evidence is claimed:
 
 `stripeSandboxReader(key, account)` accepts test keys only (`sk_test_` or
 `rk_test_`). It pins the account with `Stripe-Account`, only reads
-(`GET ...?expand[]=payment_intent.latest_charge`), refuses redirects, and is
-refused in production.
+(`GET ...?expand[]=payment_intent.latest_charge`), refuses redirects, reads
+at most 256 KiB of response, and is refused in production.

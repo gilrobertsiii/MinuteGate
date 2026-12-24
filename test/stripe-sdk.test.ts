@@ -257,6 +257,17 @@ test("the sandbox reader is read-only, test-keyed, pinned to the account and nev
   assert.equal(seen[0].init.redirect, "error");
   assert.equal(seen[0].init.method, undefined);
   assert.equal(new Headers(seen[0].init.headers).get("Stripe-Account"), ACCOUNT);
+  // An oversized or non-object response is refused before it is used.
+  const big = stripeSandboxReader("sk_test_abc", ACCOUNT, (async () =>
+    new Response(new ReadableStream({
+      start(c) {
+        for (let i = 0; i < 5; i++) c.enqueue(new Uint8Array(64 * 1024).fill(32));
+        c.close();
+      },
+    }))) as typeof fetch);
+  await assert.rejects(big.read("cs_test_1"), /too large/);
+  const odd = stripeSandboxReader("sk_test_abc", ACCOUNT, (async () => Response.json([1])) as typeof fetch);
+  await assert.rejects(odd.read("cs_test_1"), /not read/);
   const saved = process.env.NODE_ENV;
   process.env.NODE_ENV = "production";
   try {

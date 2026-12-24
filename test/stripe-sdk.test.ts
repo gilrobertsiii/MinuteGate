@@ -292,7 +292,7 @@ test("a partial refund is never settled, on return or reconciliation, even befor
   assert.equal(await svc.receipt(q.quoteId), null);
 });
 
-test("manual capture is rejected; automatic and automatic_async settle", async (t) => {
+test("manual capture never settles and never closes while payable; automatic and automatic_async settle", async (t) => {
   let skew = 0;
   t.mock.method(Date, "now", () => realNow.call(Date) + skew);
   const { card, svc, started, sessions, set } = await setup(t);
@@ -312,12 +312,30 @@ test("manual capture is rejected; automatic and automatic_async settle", async (
   );
   assert.equal(
     (await check("manual", (s) => (s.payment_intent!.capture_method = "manual"))).state,
-    "rejected",
+    "pending",
   );
   assert.equal(
     (await check("deferred", (s) => (s.payment_intent!.capture_method = "deferred"))).state,
-    "rejected",
+    "pending",
   );
+  // Authorized but not yet captured: still capturable, so the attempt stays
+  // open and no replacement collection can start on the quote.
+  const held = await check("manual-held", (s) => {
+    s.payment_intent!.capture_method = "manual";
+    s.payment_intent!.status = "requires_capture";
+    Object.assign(s.payment_intent!.latest_charge!, { captured: false, amount_captured: 0 });
+  });
+  assert.equal(held.state, "pending");
+  assert.equal((await svc.attempt(held.attempt.id))!.state, "pending");
+  await assert.rejects(svc.begin(held.q.quoteId, "card", "manual-held-2"));
+  // Expired with nothing captured: closed.
+  const lapsed = await check("manual-lapsed", (s) => {
+    s.payment_intent!.capture_method = "manual";
+    s.status = "expired";
+    s.payment_status = "unpaid";
+    Object.assign(s.payment_intent!.latest_charge!, { captured: false, amount_captured: 0 });
+  });
+  assert.equal(lapsed.state, "declined");
   // Authorized inside the hold, captured after it: Charge.created is still
   // the authorization time, so this would look on-time without the guard.
   const late = await started("manual-late");
@@ -330,7 +348,7 @@ test("manual capture is rejected; automatic and automatic_async settle", async (
   skew = late.q.expiresAtMs - realNow.call(Date) + 1000;
   assert.equal((await svc.verify(late.attempt.id, late.id)).state, "pending");
   assert.equal(await svc.receipt(late.q.quoteId), null);
-  assert.equal((await svc.reconcile(late.attempt.id)).state, "rejected");
+  assert.equal((await svc.reconcile(late.attempt.id)).state, "pending");
   assert.equal(await svc.receipt(late.q.quoteId), null);
 });
 

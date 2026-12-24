@@ -202,8 +202,13 @@ export function stripeAdapter(options: StripeOptions): StripeAdapter {
     )
       return { status: "rejected" };
     // Charge.created is the authorization time for manual capture, not
-    // capture completion. Only automatic capture may settle on it.
-    if (pi && !automaticCapture(pi.capture_method)) return { status: "rejected" };
+    // capture completion, so only automatic capture may settle on it. A
+    // manual-capture session never settles here, but it is not closed while
+    // it can still be paid or captured: it stays pending, which keeps the
+    // attempt open (no second collection) until reconciliation hands it to an
+    // operator. Only an expired session with nothing captured is declined.
+    if (pi && !automaticCapture(pi.capture_method))
+      return s.status === "expired" && !ch?.captured ? { status: "declined" } : { status: "pending" };
     const paid =
       s.status === "complete" &&
       s.payment_status === "paid" &&

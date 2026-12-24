@@ -211,6 +211,8 @@ export function stripeAdapter(options: StripeOptions): StripeAdapter {
         currency: "USD",
         transactionId: pi!.id,
         settledAtMs: ch!.created * 1000,
+        // The session's binding names this attempt's start key (checked above).
+        startKey: r.startKey,
       };
     }
     // Expired with no capture: nothing can be paid on this session any more.

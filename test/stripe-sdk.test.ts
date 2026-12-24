@@ -129,6 +129,9 @@ test("a paid, captured session settles once; a redirect alone is never evidence"
   const out = await svc.verify(attempt.id, id);
   assert.equal(out.state, "settled");
   assert.equal(out.receipt!.transactionId, "pi_" + id.slice(8));
+  // The settlement names the attempt it was made for.
+  const direct = await card.actions.lookup!(q, attempt.startKey);
+  assert.equal(direct.status === "settled" ? direct.startKey : null, attempt.startKey);
   assert.deepEqual((await svc.verify(attempt.id, id)).receipt, out.receipt);
   // Import and resume never make or accept a second session for the attempt.
   assert.deepEqual(await card.importSession(q, attempt.startKey, id), { ok: true, resumed: true });

@@ -33,10 +33,13 @@ also go to `manual_review`, which leads to `confirmed` or `failed`.
   provider call, so only one caller ever submits. The provider is keyed by
   refund ID.
 - **Confirmed needs evidence:** either the provider's reference, or an
-  operator's reference in a manual review. There is no refund receipt without
-  one.
+  operator's reference in a manual review, which must also name the operator.
+  There is no refund receipt without one.
 - **Failed releases the amount:** a failed refund frees its amount for a
-  later refund.
+  later refund. Only the answer to the refund's own submission can fail it.
+  A lookup may run while that submission is still in flight, so a lookup
+  that says "failed" moves the refund to manual review instead, and the
+  amount stays reserved.
 - **No overdraw:** refunds on one settlement never add up past what it
   collected, even when they run at the same time. Each change runs in the
   tenant's store transaction.

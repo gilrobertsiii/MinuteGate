@@ -186,7 +186,11 @@ export async function moveRefund(
   if (evidence) {
     identifier(evidence.reference);
     if (evidence.operator !== undefined) identifier(evidence.operator);
-    if (evidence.kind === "manual" && (actor !== "operator" || r.state !== "manual_review"))
+    // Manual evidence always names the operator who resolved the review.
+    if (
+      evidence.kind === "manual" &&
+      (actor !== "operator" || r.state !== "manual_review" || evidence.operator === undefined)
+    )
       throw new Error("Manual evidence needs an operator and manual review");
   }
   const next: Refund = {

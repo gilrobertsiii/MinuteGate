@@ -40,7 +40,7 @@ for (const engine of ["sqlite", "postgres"] as const) {
       if (engine === "postgres") await admin.query("CREATE SCHEMA " + schema);
       const store: Store =
         engine === "postgres" ? await postgresStore(pool) : (sqlite = await sqliteStore(join(dir, "m.sqlite")));
-      let mode: "confirm" | "fail" | "manual" | "hang" = "confirm";
+      let mode: "confirm" | "fail" | "manual" | "hang" | "late" = "confirm";
       const provider = new Map<string, string>();
       let submits = 0;
       const refundable: Adapter = {
@@ -51,6 +51,12 @@ for (const engine of ["sqlite", "postgres"] as const) {
             if (mode === "fail") return { state: "failed" };
             if (mode === "manual") return { state: "manual" };
             const ref = "re_" + req.refundId.slice(4, 20);
+            // "late": the provider records the refund only after a delay.
+            if (mode === "late") {
+              await sleep(400);
+              provider.set(req.refundId, ref);
+              return { state: "confirmed", providerRef: ref };
+            }
             provider.set(req.refundId, ref);
             if (mode === "hang") await sleep(400);
             return { state: "confirmed", providerRef: ref };
@@ -142,6 +148,20 @@ for (const engine of ["sqlite", "postgres"] as const) {
       assert.equal(found.state, "confirmed");
       assert.deepEqual(await svc.refund(ask(c.won.id, 5500, "cancellation"), "slow"), found);
 
+      // Reconciling while the submission is still in flight: the provider has
+      // not recorded the refund yet and its lookup says "failed". That never
+      // releases the amount: the refund goes to manual review, and a second
+      // full refund of the same settlement is refused.
+      const inflight = await paid();
+      mode = "late";
+      const pending = await svc.refund(ask(inflight.won.id, 5500, "cancellation"), "inflight-1");
+      assert.equal(pending.state, "submitted");
+      const early = await svc.reconcileRefund(pending.id);
+      assert.equal(early.state, "manual_review");
+      await assert.rejects(svc.refund(ask(inflight.won.id, 5500, "cancellation"), "inflight-2"), /exceeds/);
+      mode = "confirm";
+      await sleep(450);
+
       // Failed refunds release their amount.
       const d = await paid();
       mode = "fail";
@@ -160,6 +180,11 @@ for (const engine of ["sqlite", "postgres"] as const) {
         /operator/,
       );
       await assert.rejects(store.moveRefund(tenant, manual.id, "confirmed", "operator", Date.now()), /Evidence/);
+      // Manual evidence must name the operator.
+      await assert.rejects(
+        store.moveRefund(tenant, manual.id, "confirmed", "operator", Date.now(), { kind: "manual", reference: "x" }),
+        /operator/,
+      );
       const confirmed = await svc.resolveManualRefund(manual.id, "confirmed", {
         operator: "ops-2",
         reference: "usdc-return-0xabc",

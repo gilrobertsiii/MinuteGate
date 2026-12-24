@@ -79,6 +79,12 @@ question YAR-909 left open:
   claimed for a single attempt. Two equal-price checkouts whose `payeeRef`
   values alias the same wallet cannot both take a receipt from one transfer.
   Store uniqueness for a USDC settlement keys on that wallet, not the alias.
+  A store that recorded the transfer under the pre-upgrade `payeeRef` key
+  still unique-checks a later wallet-scoped write of the same `transactionId`.
+- **In-flight claim first:** `verify()` reconciles an existing per-attempt
+  settlement claim before claiming the incoming authorization. A replayed
+  nonce owned by another checkout cannot reject this attempt or release an
+  unrelated payment that may still settle on-chain.
 
 When the payment window closes with no settlement claimed, reconciliation
 closes the claim, so a late proof is refused.

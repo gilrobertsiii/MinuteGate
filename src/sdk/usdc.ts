@@ -132,8 +132,10 @@ export function memoryUsdcBook(): UsdcBook {
     claimOf: claims.get,
     closeClaims: (k) => claims.put(k, "void"),
     async claimAuthorization(slot, startKey) {
+      // Auth slots are start keys only; nothing writes "void" here. A void
+      // sentinel is not caller-owned.
       const owned = await auths.put(slot, startKey);
-      return owned === "void" ? startKey : owned;
+      return owned === "void" ? "void" : owned;
     },
   };
 }
@@ -170,7 +172,7 @@ export function fileUsdcBook(dir: string): UsdcBook {
     closeClaims: async (k) => create<SettleClaim>(path(k, ".settle"), "void"),
     async claimAuthorization(slot, startKey) {
       const owned = create(authFile(slot), startKey);
-      return owned === "void" ? startKey : owned;
+      return owned === "void" ? "void" : owned;
     },
   };
 }
@@ -471,11 +473,26 @@ export function usdcAdapter(options: UsdcOptions): UsdcAdapter {
           validBeforeMs: Number(a.validBefore) * 1000,
           digest: createHash("sha256").update(canonical(payment)).digest("hex"),
         };
+        // An in-flight payment on this attempt is reconciled first. A replayed
+        // authorization owned by another checkout must not reject this attempt
+        // and drop the money already submitted.
+        const held = await book.claimOf(record.startKey);
+        if (held === "void") return { status: "declined" };
+        if (held)
+          return credit(await onChain(quote, record, held), { status: "pending" });
         const owner = await book.claimAuthorization(
           authSlot(claim.from, claim.nonce),
           record.startKey,
         );
-        if (owner !== record.startKey) return { status: "rejected" };
+        if (owner !== record.startKey) {
+          const raced = await book.claimOf(record.startKey);
+          if (raced === "void") return { status: "declined" };
+          if (raced)
+            return credit(await onChain(quote, record, raced), {
+              status: "pending",
+            });
+          return { status: "rejected" };
+        }
         const won = await book.claim(record.startKey, claim);
         if (won === "void") return { status: "declined" };
         // Lost the claim (a replay, or another signed payment): never submit.

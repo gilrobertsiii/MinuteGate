@@ -4,8 +4,8 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sqliteStore } from "../src/sdk/sqlite.js";
-import { transactionScope } from "../src/sdk/store.js";
-import { Registry } from "../src/sdk/adapters.js";
+import { tenantKey, transactionScope } from "../src/sdk/store.js";
+import { Registry, type Settlement } from "../src/sdk/adapters.js";
 import { merchantService } from "../src/sdk/server.js";
 import { openStates, readQuote, type Destination, type Quote } from "../src/sdk/core.js";
 import { lightningAdapter } from "../src/sdk/lightning.js";
@@ -106,7 +106,7 @@ async function setup(
     const ch = (await usdc.challenge(attempt.startKey))!;
     return { q, attempt, ch };
   }
-  return { usdc, ln, node, base, svc, quote, started, dir };
+  return { usdc, ln, node, base, svc, quote, started, dir, store };
 }
 const leaks = (value: unknown) => JSON.stringify(value ?? null).includes("10.0.0.5");
 
@@ -551,6 +551,34 @@ async function aliasPair(t: import("node:test").TestContext, race = false) {
     });
   return { base, usdc, svcA, svcB, start, replay };
 }
+function executedAlsoValid(base: ReturnType<typeof simulatedBase>) {
+  return {
+    async verify(p: PaymentPayload, r: PaymentRequirements) {
+      const v = await base.facilitator.verify(p, r);
+      if (v.isValid) return v;
+      const a = p.payload.authorization;
+      const used = await base.chain.authorization(p.accepted.asset, a.from, a.nonce);
+      if (
+        used?.success &&
+        used.to.toLowerCase() === a.to.toLowerCase() &&
+        used.value === a.value
+      )
+        return { isValid: true, payer: a.from };
+      return v;
+    },
+    settle: (p: PaymentPayload, r: PaymentRequirements) =>
+      base.facilitator.settle(p, r),
+  };
+}
+function replayProof(
+  base: ReturnType<typeof simulatedBase>,
+  header: string,
+  original: PaymentPayload,
+) {
+  return base.payer("fan").pay(header, (p) => {
+    p.payload.authorization = { ...original.payload.authorization };
+  });
+}
 
 test("transaction uniqueness keys USDC by recipient wallet, not payeeRef alias", () => {
   const wallet = HOST.toLowerCase();
@@ -678,4 +706,98 @@ test("a confirmed missing transfer after validBefore is still declined", async (
   assert.equal((await svc.reconcile(never.attempt.id)).state, "declined");
   await svc.begin(never.q.quoteId, "usdc", "k-absent-next");
   assert.equal(base.transfers().length, 0);
+});
+
+test("a replayed authorization owned by another checkout does not reject an in-flight USDC payment", async (t) => {
+  // Vercel Security Review 01MAK1GS19KTBECXGZ5NBZ27QP / MinuteGate/4.
+  const simulator = simulatedBase(USDC);
+  const { svc, started } = await setup(t, {
+    facilitator: executedAlsoValid(simulator),
+    chain: simulator.chain,
+  });
+  simulator.facilitator.mode = "lose-response";
+  const victim = await started("k-held");
+  const victimPaid = simulator.payer("fan").pay(victim.ch.header);
+  assert.equal((await svc.verify(victim.attempt.id, victimPaid)).state, "unavailable");
+  assert.equal(simulator.transfers().length, 1);
+  const victimTx = simulator.transfers()[0].transaction;
+  await assert.rejects(svc.begin(victim.q.quoteId, "usdc", "k-held-again"), /unresolved/);
+
+  simulator.facilitator.mode = "ok";
+  const other = await started("k-other-auth");
+  const otherPaid = simulator.payer("fan").pay(other.ch.header);
+  assert.equal((await svc.verify(other.attempt.id, otherPaid)).state, "settled");
+
+  const stolen = replayProof(
+    simulator,
+    victim.ch.header,
+    decodeHeader(otherPaid) as PaymentPayload,
+  );
+  const replayed = await svc.verify(victim.attempt.id, stolen);
+  assert.notEqual(replayed.state, "rejected");
+  assert.notEqual(replayed.state, "declined");
+  assert.equal(simulator.transfers().length, 2);
+  if (replayed.state === "settled") {
+    assert.equal(replayed.receipt!.transactionId, victimTx);
+  } else {
+    assert.ok(openStates.includes(replayed.state));
+    await assert.rejects(svc.begin(victim.q.quoteId, "usdc", "k-held-stolen"), /unresolved/);
+  }
+  const found = await svc.reconcile(victim.attempt.id);
+  assert.equal(found.state, "settled");
+  assert.equal(found.receipt!.transactionId, victimTx);
+  assert.equal(simulator.transfers().length, 2);
+  const retried = await svc.begin(victim.q.quoteId, "usdc", "k-held-done");
+  assert.deepEqual(retried.receipt, found.receipt);
+});
+
+test("a legacy payeeRef-scoped USDC transaction still unique-checks a wallet-scoped settlement", async (t) => {
+  // Vercel Security Review 01MAK1H5012QQ803KZK81N5645 / MinuteGate/5.
+  const { svc, store, started } = await setup(t);
+  const tenant = tenantKey("parking-test", "demo");
+  const first = await started("k-legacy-scope");
+  const tx = "0x" + "cd".repeat(32);
+  const legacy: Settlement = {
+    status: "settled",
+    quoteId: first.q.quoteId,
+    payeeRef: usdcOffer.payeeRef,
+    amountMinor: 5500,
+    currency: "USD",
+    transactionId: tx,
+    settledAtMs: Date.now() - 1,
+    startKey: first.attempt.startKey,
+  };
+  assert.equal((await store.record(tenant, first.attempt.id, legacy, Date.now())).state, "settled");
+  const upgraded = await store.record(
+    tenant,
+    first.attempt.id,
+    { ...legacy, account: HOST.toLowerCase() },
+    Date.now(),
+  );
+  assert.equal(upgraded.state, "settled");
+  assert.equal(upgraded.receipt!.id, first.attempt.id);
+  assert.equal(upgraded.receipt!.transactionId, tx);
+  assert.equal(await svc.compensation(first.q.quoteId), null);
+
+  const second = await started("k-legacy-replay");
+  const replayed = await store.record(
+    tenant,
+    second.attempt.id,
+    {
+      status: "settled",
+      quoteId: second.q.quoteId,
+      payeeRef: usdcOffer.payeeRef,
+      amountMinor: 5500,
+      currency: "USD",
+      transactionId: tx,
+      settledAtMs: Date.now() - 1,
+      startKey: second.attempt.startKey,
+      account: HOST.toLowerCase(),
+    },
+    Date.now(),
+  );
+  assert.equal(replayed.state, "rejected");
+  assert.equal(replayed.receipt, null);
+  assert.equal(await svc.receipt(second.q.quoteId), null);
+  assert.equal((await svc.receipt(first.q.quoteId))!.transactionId, tx);
 });

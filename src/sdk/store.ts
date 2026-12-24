@@ -174,6 +174,19 @@ function accountOf(result: Settlement) {
     ? result.account
     : undefined;
 }
+// Wallet-scoped USDC keys plus the pre-upgrade payeeRef-scoped key, so a
+// store that recorded a transfer before account-scoping still unique-checks it.
+function transactionKeys(
+  quote: Quote,
+  method: string,
+  transactionId: string,
+  account?: string,
+) {
+  const scope = transactionScope(quote, method, transactionId, account);
+  if (account === undefined) return [scope];
+  const legacy = transactionScope(quote, method, transactionId);
+  return legacy === scope ? [scope] : [scope, legacy];
+}
 export async function migrate(query: Query) {
   for (const step of migrations) for (const sql of step) await query(sql);
 }
@@ -366,26 +379,26 @@ export function createStore(tx: Transaction): Store {
         if (!(await claimEvent(query, tenant, attempt, eventKey, "reversed", nowMs)))
           return { ...(await outcomeOf(query, tenant, attempt, attempt.state)), duplicate: true };
         const quote = (await loadQuote(query, tenant, attempt.quoteId))!;
-        const id = settlementKey(
-          transactionScope(
-            quote,
-            attempt.method,
-            result.transactionId,
-            accountOf(result),
-          ),
+        const aliases = transactionKeys(
+          quote,
+          attempt.method,
+          result.transactionId,
+          accountOf(result),
         );
-        const [row] = await query(
-          "SELECT id FROM mg_settlements WHERE tenant=? AND id=?",
-          [tenant, id],
+        const ids = aliases.map(settlementKey);
+        const found = await query(
+          `SELECT id FROM mg_settlements WHERE tenant=? AND id IN (${ids.map(() => "?").join(",")})`,
+          [tenant, ...ids],
         );
-        if (row)
+        const id = found[0] ? String(found[0].id) : ids[0];
+        if (found[0])
           await query(
             "UPDATE mg_settlements SET state='reversed', updated_ms=? WHERE tenant=? AND id=?",
             [nowMs, tenant, id],
           );
         const winner = await loadReceipt(query, tenant, attempt.quoteId);
         await compensate(query, tenant, attempt.quoteId, winner?.id ?? null,
-          row ? "reversed" : "reversal_unmatched", row ? id : null, nowMs);
+          found[0] ? "reversed" : "reversal_unmatched", found[0] ? id : null, nowMs);
         return outcomeOf(query, tenant, attempt, attempt.state);
       });
     },
@@ -688,21 +701,42 @@ async function apply(
     return outcomeOf(query, tenant, attempt, result.status);
   }
   const quote = (await loadQuote(query, tenant, attempt.quoteId))!;
+  const account = accountOf(result);
   const scope = transactionScope(
     quote,
     attempt.method,
     result.transactionId,
-    accountOf(result),
+    account,
   );
-  await query(
-    `INSERT INTO mg_transactions (scope,tenant,quote_id,attempt_id,recorded_ms)
-    VALUES (?,?,?,?,?) ON CONFLICT (scope) DO NOTHING`,
-    [scope, tenant, attempt.quoteId, attempt.id, nowMs],
+  const aliases = transactionKeys(
+    quote,
+    attempt.method,
+    result.transactionId,
+    account,
   );
-  const [owner] = await query(
-    "SELECT tenant,attempt_id FROM mg_transactions WHERE scope=?",
-    [scope],
+  const listed = await query(
+    `SELECT tenant,attempt_id FROM mg_transactions WHERE scope IN (${aliases.map(() => "?").join(",")})`,
+    aliases,
   );
+  const foreign = listed.find(
+    (row) => row.tenant !== tenant || row.attempt_id !== attempt.id,
+  );
+  // Same attempt already recorded this transfer under the wallet key or the
+  // legacy payeeRef key: do not insert a second scope or a second settlement.
+  if (!foreign && listed.length)
+    return outcomeOf(query, tenant, attempt, attempt.state);
+  if (!foreign)
+    await query(
+      `INSERT INTO mg_transactions (scope,tenant,quote_id,attempt_id,recorded_ms)
+      VALUES (?,?,?,?,?) ON CONFLICT (scope) DO NOTHING`,
+      [scope, tenant, attempt.quoteId, attempt.id, nowMs],
+    );
+  const [owner] = foreign
+    ? [foreign]
+    : await query(
+        "SELECT tenant,attempt_id FROM mg_transactions WHERE scope=?",
+        [scope],
+      );
   if (owner.tenant !== tenant || owner.attempt_id !== attempt.id) {
     // A transaction cannot satisfy two quotes or two attempts. Keep the
     // evidence once per attempt and transaction, however often it is seen.

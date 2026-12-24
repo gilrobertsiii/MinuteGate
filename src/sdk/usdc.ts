@@ -491,7 +491,9 @@ export function usdcAdapter(options: UsdcOptions): UsdcAdapter {
             return credit(await onChain(quote, record, raced), {
               status: "pending",
             });
-          return { status: "rejected" };
+          // Another checkout owns this nonce. Same as a bad proof: drop only
+          // this request so a legitimate payment on this attempt can still land.
+          return { status: "pending" };
         }
         const won = await book.claim(record.startKey, claim);
         if (won === "void") return { status: "declined" };
@@ -521,7 +523,14 @@ export function usdcAdapter(options: UsdcOptions): UsdcAdapter {
         if (!c) return { status: "pending" };
         if (c === "void") return { status: "declined" };
         const owner = await book.claimAuthorization(authSlot(c.from, c.nonce), startKey);
-        if (owner !== startKey) return { status: "rejected" };
+        if (owner !== startKey) {
+          // Do not credit a transfer bound to another checkout, and do not
+          // reject this attempt: a concurrent legitimate payment may still be
+          // in flight.
+          return Date.now() < c.validBeforeMs
+            ? { status: "pending" }
+            : { status: "declined" };
+        }
         // A chain-read error is not "not found": keep the attempt open even
         // after validBefore. Only a successful read that finds nothing declines.
         return credit(

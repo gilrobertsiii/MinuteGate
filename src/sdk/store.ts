@@ -187,6 +187,37 @@ function transactionKeys(
   const legacy = transactionScope(quote, method, transactionId);
   return legacy === scope ? [scope] : [scope, legacy];
 }
+function likeEscape(value: string) {
+  return value.replace(/#/g, "##").replace(/%/g, "#%").replace(/_/g, "#_");
+}
+// Any 5-element scope for this environment, method, network and transaction,
+// regardless of payeeRef or wallet. Used when the adapter names a canonical
+// account: one on-chain hash cannot pay two aliases of that rail.
+function railPattern(quote: Quote, method: string, transactionId: string) {
+  const d = select(quote, method, 0);
+  const head = likeEscape(
+    JSON.stringify([quote.environment, d.method, d.network]),
+  ).slice(0, -1);
+  return head + ",%" + likeEscape("," + JSON.stringify(transactionId) + "]");
+}
+async function loadTransactions(
+  query: Query,
+  quote: Quote,
+  method: string,
+  transactionId: string,
+  account?: string,
+) {
+  const keys = transactionKeys(quote, method, transactionId, account);
+  if (account === undefined)
+    return query(
+      `SELECT tenant,attempt_id,scope FROM mg_transactions WHERE scope IN (${keys.map(() => "?").join(",")})`,
+      keys,
+    );
+  return query(
+    `SELECT tenant,attempt_id,scope FROM mg_transactions WHERE scope IN (${keys.map(() => "?").join(",")}) OR scope LIKE ? ESCAPE '#'`,
+    [...keys, railPattern(quote, method, transactionId)],
+  );
+}
 export async function migrate(query: Query) {
   for (const step of migrations) for (const sql of step) await query(sql);
 }
@@ -379,13 +410,26 @@ export function createStore(tx: Transaction): Store {
         if (!(await claimEvent(query, tenant, attempt, eventKey, "reversed", nowMs)))
           return { ...(await outcomeOf(query, tenant, attempt, attempt.state)), duplicate: true };
         const quote = (await loadQuote(query, tenant, attempt.quoteId))!;
+        const account = accountOf(result);
         const aliases = transactionKeys(
           quote,
           attempt.method,
           result.transactionId,
-          accountOf(result),
+          account,
         );
-        const ids = aliases.map(settlementKey);
+        const listed = await loadTransactions(
+          query,
+          quote,
+          attempt.method,
+          result.transactionId,
+          account,
+        );
+        const ids = [
+          ...new Set([
+            ...aliases.map(settlementKey),
+            ...listed.map((row) => settlementKey(String(row.scope))),
+          ]),
+        ];
         const found = await query(
           `SELECT id FROM mg_settlements WHERE tenant=? AND id IN (${ids.map(() => "?").join(",")})`,
           [tenant, ...ids],
@@ -708,15 +752,12 @@ async function apply(
     result.transactionId,
     account,
   );
-  const aliases = transactionKeys(
+  const listed = await loadTransactions(
+    query,
     quote,
     attempt.method,
     result.transactionId,
     account,
-  );
-  const listed = await query(
-    `SELECT tenant,attempt_id FROM mg_transactions WHERE scope IN (${aliases.map(() => "?").join(",")})`,
-    aliases,
   );
   const foreign = listed.find(
     (row) => row.tenant !== tenant || row.attempt_id !== attempt.id,

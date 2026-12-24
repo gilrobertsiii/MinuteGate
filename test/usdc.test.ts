@@ -549,7 +549,7 @@ async function aliasPair(t: import("node:test").TestContext, race = false) {
     base.payer("fan").pay(header, (p) => {
       p.payload.authorization = { ...original.payload.authorization };
     });
-  return { base, usdc, svcA, svcB, start, replay };
+  return { base, usdc, svcA, svcB, start, replay, store };
 }
 function executedAlsoValid(base: ReturnType<typeof simulatedBase>) {
   return {
@@ -800,4 +800,103 @@ test("a legacy payeeRef-scoped USDC transaction still unique-checks a wallet-sco
   assert.equal(replayed.receipt, null);
   assert.equal(await svc.receipt(second.q.quoteId), null);
   assert.equal((await svc.receipt(first.q.quoteId))!.transactionId, tx);
+});
+
+test("a concurrent foreign authorization replay does not reject an attempt before its payment submits", async (t) => {
+  // Vercel Security Review 01MAK2715FRNJC63HJWP058TNJ / MinuteGate/6.
+  const simulator = simulatedBase(USDC);
+  let holdNonce: string | undefined;
+  let releaseLegit!: () => void;
+  const hold = new Promise<void>((ok) => (releaseLegit = ok));
+  t.after(() => releaseLegit());
+  let signalEntered!: () => void;
+  const entered = new Promise<void>((ok) => (signalEntered = ok));
+  const inner = executedAlsoValid(simulator);
+  const { svc, started } = await setup(t, {
+    facilitator: {
+      async verify(p: PaymentPayload, r: PaymentRequirements) {
+        if (holdNonce && p.payload.authorization.nonce.toLowerCase() === holdNonce) {
+          signalEntered();
+          await hold;
+        }
+        return inner.verify(p, r);
+      },
+      settle: (p, r) => inner.settle(p, r),
+    },
+    chain: simulator.chain,
+  });
+  const victim = await started("k-concurrent-auth");
+  const other = await started("k-foreign-first");
+  const otherPaid = simulator.payer("fan").pay(other.ch.header);
+  assert.equal((await svc.verify(other.attempt.id, otherPaid)).state, "settled");
+  const victimPaid = simulator.payer("fan").pay(victim.ch.header);
+  holdNonce = (
+    decodeHeader(victimPaid) as PaymentPayload
+  ).payload.authorization.nonce.toLowerCase();
+  const stolen = replayProof(
+    simulator,
+    victim.ch.header,
+    decodeHeader(otherPaid) as PaymentPayload,
+  );
+  const legit = svc.verify(victim.attempt.id, victimPaid);
+  await entered;
+  const replayed = await svc.verify(victim.attempt.id, stolen);
+  assert.notEqual(replayed.state, "rejected");
+  assert.notEqual(replayed.state, "declined");
+  assert.notEqual(replayed.state, "settled");
+  assert.ok(openStates.includes(replayed.state));
+  await assert.rejects(svc.begin(victim.q.quoteId, "usdc", "k-concurrent-again"), /unresolved/);
+  releaseLegit();
+  const won = await legit;
+  assert.equal(won.state, "settled");
+  assert.equal(won.receipt!.transactionId, simulator.transfers()[1].transaction);
+  assert.equal(simulator.transfers().length, 2);
+  assert.ok(await svc.receipt(other.q.quoteId));
+  assert.equal((await svc.receipt(victim.q.quoteId))!.transactionId, won.receipt!.transactionId);
+});
+
+test("a legacy USDC transfer under one payee alias cannot settle another alias of the same wallet", async (t) => {
+  // Vercel Security Review 01MAK27M31ZYT6FQY30B3QP1K5 / MinuteGate/7.
+  const { store, svcA, svcB, start } = await aliasPair(t);
+  const tenant = tenantKey("parking-test", "demo");
+  const first = await start(svcA, "k-alias-legacy");
+  const tx = "0x" + "11".repeat(32);
+  const recorded = await store.record(
+    tenant,
+    first.attempt.id,
+    {
+      status: "settled",
+      quoteId: first.q.quoteId,
+      payeeRef: ALIAS_A,
+      amountMinor: 5500,
+      currency: "USD",
+      transactionId: tx,
+      settledAtMs: Date.now() - 1,
+      startKey: first.attempt.startKey,
+    },
+    Date.now(),
+  );
+  assert.equal(recorded.state, "settled");
+  const second = await start(svcB, "k-alias-replay");
+  const replayed = await store.record(
+    tenant,
+    second.attempt.id,
+    {
+      status: "settled",
+      quoteId: second.q.quoteId,
+      payeeRef: ALIAS_B,
+      amountMinor: 5500,
+      currency: "USD",
+      transactionId: tx,
+      settledAtMs: Date.now() - 1,
+      startKey: second.attempt.startKey,
+      account: HOST.toLowerCase(),
+    },
+    Date.now(),
+  );
+  assert.equal(replayed.state, "rejected");
+  assert.equal(replayed.receipt, null);
+  assert.equal(await svcB.receipt(second.q.quoteId), null);
+  assert.equal((await svcA.receipt(first.q.quoteId))!.transactionId, tx);
+  assert.equal(await svcA.compensation(first.q.quoteId), null);
 });

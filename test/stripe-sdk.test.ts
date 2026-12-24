@@ -170,7 +170,10 @@ test("capture, refunds, disputes, wallets and card fallback", async (t) => {
     await card.importSession(q, attempt.startKey, id);
     sessions.set(id, { account: ACCOUNT, session: paidSession(q, attempt.startKey, id) });
     set(id, change);
-    return { state: (await svc.verify(attempt.id, id)).state, q, attempt, id };
+    // A return can only settle; reconciliation gives the closing outcome.
+    const returned = (await svc.verify(attempt.id, id)).state;
+    if (returned !== "pending") return { state: returned, q, attempt, id };
+    return { state: (await svc.reconcile(attempt.id)).state, q, attempt, id };
   };
   const charge = (s: StripeSession) => s.payment_intent!.latest_charge!;
   assert.equal((await check("uncaptured", (s) => (charge(s).captured = false))).state, "pending");
@@ -207,6 +210,34 @@ test("capture, refunds, disputes, wallets and card fallback", async (t) => {
     s.payment_intent = null;
   });
   assert.equal(gone.state, "declined");
+});
+
+test("an earlier attempt's closed session never closes its replacement", async (t) => {
+  const { card, svc, quote, sessions } = await setup(t);
+  const q = await quote();
+  const first = (await svc.begin(q.quoteId, "card", "replay-a")).attempt;
+  await svc.initiate(first.id);
+  const old = "cs_test_replayA" + q.quoteId.replace(/[^A-Za-z0-9]/g, "");
+  sessions.set(old, { account: ACCOUNT, session: openSession(q, first.startKey, old) });
+  assert.deepEqual(await card.importSession(q, first.startKey, old), { ok: true, resumed: false });
+  // The first session is refunded, then expires: the first attempt closes.
+  sessions.set(old, { account: ACCOUNT, session: paidSession(q, first.startKey, old) });
+  sessions.get(old)!.session.payment_intent!.latest_charge!.refunded = true;
+  assert.equal((await svc.verify(first.id, old)).state, "pending");
+  assert.equal((await svc.reconcile(first.id)).state, "rejected");
+  const second = (await svc.begin(q.quoteId, "card", "replay-b")).attempt;
+  await svc.initiate(second.id);
+  const fresh = "cs_test_replayB" + q.quoteId.replace(/[^A-Za-z0-9]/g, "");
+  sessions.set(fresh, { account: ACCOUNT, session: openSession(q, second.startKey, fresh) });
+  assert.deepEqual(await card.importSession(q, second.startKey, fresh), { ok: true, resumed: false });
+  // Replaying the first, refunded or expired, session leaves the second open.
+  assert.equal((await svc.verify(second.id, old)).state, "pending");
+  Object.assign(sessions.get(old)!.session, { status: "expired", payment_status: "unpaid", payment_intent: null });
+  assert.equal((await svc.verify(second.id, old)).state, "pending");
+  assert.equal((await svc.attempt(second.id))!.state, "pending");
+  // Its own session still pays.
+  sessions.set(fresh, { account: ACCOUNT, session: paidSession(q, second.startKey, fresh) });
+  assert.equal((await svc.verify(second.id, fresh)).state, "settled");
 });
 
 test("D1 timing: a 30-minute hold cannot start, 35 can, a resume always can", async (t) => {

@@ -44,6 +44,12 @@ If the session is still open, or a card was declined and the payer can try
 another card (card fallback), the answer is `pending`. An expired session with
 no capture is `declined`.
 
+A returned session ID does not say which attempt it was sent for, so
+`verify` can only settle; anything else it finds reads as `pending`. The
+closing outcomes (`rejected`, `declined`) come from reconciliation, which
+reads the attempt's own session. An earlier attempt's refunded or expired
+session replayed against a replacement never closes the replacement.
+
 ## D1 timing
 
 A new start needs 31 minutes of hold left. Card holds are 35 minutes, with 31

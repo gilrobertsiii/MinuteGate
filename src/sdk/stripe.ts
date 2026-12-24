@@ -238,7 +238,13 @@ export function stripeAdapter(options: StripeOptions): StripeAdapter {
         const r = await book.get(owner);
         if (!r || r === "void" || r.quoteId !== quote.quoteId || r.sessionId !== reference)
           return { status: "pending" };
-        return evaluate(quote, r);
+        // A returned session ID does not say which attempt it was sent for,
+        // so it may only settle (and a settlement names its start key, which
+        // the SDK checks). Closing outcomes come from lookup, which reads the
+        // attempt's own session: an earlier attempt's refunded or expired
+        // session replayed here never closes a replacement that can still pay.
+        const out = await evaluate(quote, r);
+        return out.status === "settled" || out.status === "unavailable" ? out : { status: "pending" };
       },
       async lookup(quote, startKey) {
         let r = await book.get(startKey);

@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'">
+<title>Park an AI Car | MinuteGate</title>
+<link rel="stylesheet" href="./simulator.css">
+<script type="module" src="./ui.mjs"></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to simulator</a>
+<header><a href="../index.html">MinuteGate</a><a href="../protocol/">Protocol</a></header>
+<main id="main">
+<p class="badge">Simulation · No real money or reservations</p>
+<h1>Park an AI Car</h1>
+<p>AIParking.Space plays the app driving the car. Choose a seller and follow the messages that unlock a parking spot.</p>
+<div class="play" hidden>
+<section aria-labelledby="street-heading">
+<h2 id="street-heading">Choose a parking spot</h2>
+<div class="street" data-position="street" data-vendor="">
+<img src="./street.svg" alt="" width="600" height="220">
+<span class="car" aria-hidden="true"></span>
+</div>
+<ul class="vendors" id="vendors"></ul>
+<p class="small">Fictional meter and garage. The FanParking.Space driveway is an example, not a live listing or integration.</p>
+</section>
+<section class="exchange" aria-labelledby="step">
+<h2 id="step" tabindex="-1"></h2>
+<p id="quote" class="badge" hidden></p>
+<p id="description"></p>
+<p id="pass" hidden></p>
+<div id="actions" class="actions"></div>
+<section id="playground" hidden aria-labelledby="playground-heading">
+<h3 id="playground-heading" tabindex="-1">Replay with another payment type</h3>
+<p>The seller and price stay the same. Only the pretend payment changes.</p>
+<div id="methods" class="actions"></div>
+</section>
+<details id="messages" hidden><summary>View protocol messages</summary><ol id="transcript"></ol></details>
+<p class="small">Back rewinds this demo. It does not refund or reverse a real payment.</p>
+<span id="announcement" class="visually-hidden" role="status"></span>
+</section>
+</div>
+<section id="fallback" aria-labelledby="fallback-heading">
+<h2 id="fallback-heading">How the demo works</h2>
+<ol><li>The car asks for 30 minutes.</li><li>The vendor responds with a fixed upfront quote (HTTP 402).</li><li>The buyer approves a pretend payment.</li><li>The car retries and the vendor verifies the payment. Approval alone does not grant access.</li><li>The vendor gives the car a demo parking pass.</li></ol>
+<p>Turn on JavaScript to try the interactive version, or <a href="../protocol/">read the protocol</a>.</p>
+</section>
+</main>
+</body>
+</html>

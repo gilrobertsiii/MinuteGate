@@ -226,6 +226,80 @@ for (const engine of ["sqlite", "postgres"] as const) {
       assert.equal(lostHold.state, "confirmed");
       assert.equal(lostHold.compensationId, (await svc.compensation(h.q.quoteId))!.id);
       assert.equal((await svc.refunds(h.q.quoteId)).length, 1);
+
+      // A settlement reversed after the refund was requested cannot be
+      // submitted, sent to manual review, or operator-confirmed. Failed
+      // close-out and provider confirmation of an already-submitted refund
+      // still work.
+      const reverse = (
+        attempt: { id: string },
+        won: { method: string; transactionId: string },
+        quoteId: string,
+      ) =>
+        store.reverse(
+          tenant,
+          attempt.id,
+          {
+            status: "settled",
+            quoteId,
+            payeeRef: "acct_" + won.method,
+            amountMinor: 5500,
+            currency: "USD",
+            transactionId: won.transactionId,
+            settledAtMs: Date.now() - 1,
+          },
+          Date.now(),
+          "evt:rev:" + randomUUID(),
+        );
+
+      const held = await paid();
+      const parked = await store.requestRefund(tenant, "held-1", ask(held.won.id, 1000), Date.now());
+      assert.equal(parked.state, "requested");
+      await reverse(held.attempt, held.won, held.q.quoteId);
+      const beforeHeld = submits;
+      await assert.rejects(svc.refund(ask(held.won.id, 1000), "held-1"), /Settlement reversed/);
+      assert.equal(submits, beforeHeld);
+      assert.equal((await svc.getRefund(parked.id))!.state, "requested");
+      await assert.rejects(
+        store.moveRefund(tenant, parked.id, "submitted", "merchant", Date.now()),
+        /Settlement reversed/,
+      );
+      await assert.rejects(
+        store.moveRefund(tenant, parked.id, "manual_review", "merchant", Date.now()),
+        /Settlement reversed/,
+      );
+
+      const revManual = await paid("final");
+      const review = await svc.refund(ask(revManual.won.id, 5500, "cancellation"), "rev-manual");
+      assert.equal(review.state, "manual_review");
+      await reverse(revManual.attempt, revManual.won, revManual.q.quoteId);
+      await assert.rejects(
+        svc.resolveManualRefund(review.id, "confirmed", {
+          operator: "ops-3",
+          reference: "usdc-return-0xdead",
+        }),
+        /Settlement reversed/,
+      );
+      assert.equal((await svc.getRefund(review.id))!.state, "manual_review");
+      assert.equal(
+        (
+          await svc.resolveManualRefund(review.id, "failed", {
+            operator: "ops-3",
+            reference: "closed-after-reversal",
+          })
+        ).state,
+        "failed",
+      );
+
+      const already = await paid();
+      mode = "hang";
+      const waiting = await svc.refund(ask(already.won.id, 1000), "already-submitted");
+      assert.equal(waiting.state, "submitted");
+      await reverse(already.attempt, already.won, already.q.quoteId);
+      assert.equal((await svc.refund(ask(already.won.id, 1000), "already-submitted")).state, "submitted");
+      mode = "confirm";
+      await sleep(450);
+      assert.equal((await svc.reconcileRefund(waiting.id)).state, "confirmed");
     },
   );
 }

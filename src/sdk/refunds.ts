@@ -67,6 +67,15 @@ const write = (query: Query, tenant: string, r: Refund) =>
     tenant,
     r.id,
   ]);
+// Re-read settlement state in the same store transaction. A reversal after the
+// refund was requested must not be submitted or operator-confirmed.
+async function refuseReversed(query: Query, tenant: string, settlementId: string) {
+  const [row] = await query("SELECT state FROM mg_settlements WHERE tenant=? AND id=?", [
+    tenant,
+    settlementId,
+  ]);
+  if (row?.state === "reversed") throw new Error("Settlement reversed");
+}
 // Start a refund, or resume the one this request key already started.
 export async function requestRefund(
   query: Query,
@@ -92,6 +101,7 @@ export async function requestRefund(
       r.approvedBy !== approvedBy
     )
       throw new Error("Request key conflict");
+    if (r.state === "requested") await refuseReversed(query, tenant, r.settlementId);
     return r;
   }
   const [row] = await query(
@@ -193,6 +203,13 @@ export async function moveRefund(
     )
       throw new Error("Manual evidence needs an operator and manual review");
   }
+  // submitted / requested->manual_review / operator confirm: never after a reversal.
+  // manual_review->failed and provider confirm of an already-submitted refund still go.
+  if (
+    (r.state === "requested" && (to === "submitted" || to === "manual_review")) ||
+    (r.state === "manual_review" && to === "confirmed" && actor === "operator")
+  )
+    await refuseReversed(query, tenant, r.settlementId);
   const next: Refund = {
     ...r,
     state: to,

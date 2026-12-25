@@ -43,6 +43,11 @@ also go to `manual_review`, which leads to `confirmed` or `failed`.
 - **No overdraw:** refunds on one settlement never add up past what it
   collected, even when they run at the same time. Each change runs in the
   tenant's store transaction.
+- **No refund after reversal:** a `reversed` settlement cannot start a
+  refund, resume one still in `requested`, be submitted, or be
+  operator-confirmed from `manual_review`. An operator can still fail the
+  review. Provider confirmation of an already-`submitted` refund still
+  records: the provider may have executed it before the reversal arrived.
 - **Redacted audit:** each refund keeps an audit of state, actor (merchant,
   provider or operator) and time, plus a short fingerprint of any reference,
   never the reference or provider text.

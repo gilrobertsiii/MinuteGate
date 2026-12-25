@@ -10,7 +10,13 @@ import {
   type Terms,
 } from "./core.js";
 import { type Store, tenantKey } from "./store.js";
-import { type Capability, type Registry, type Result } from "./adapters.js";
+import {
+  type Capability,
+  type RefundAnswer,
+  type Registry,
+  type Result,
+} from "./adapters.js";
+import type { Refund, RefundInput } from "./refunds.js";
 
 export interface Merchant {
   billerId: string;
@@ -122,7 +128,96 @@ export async function merchantService(
       };
     return store.record(tenant, attempt.id, result, Date.now());
   }
+  // MG-51: record the provider's answer about a refund.
+  async function applyRefund(
+    r: Refund,
+    answer: RefundAnswer | { state: "unavailable" },
+    op: "submit" | "lookup",
+  ) {
+    const now = Date.now();
+    if (answer.state === "confirmed")
+      return (
+        await store.moveRefund(tenant, r.id, "confirmed", "provider", now, {
+          kind: "provider",
+          reference: answer.providerRef!,
+        })
+      ).refund;
+    // Only the answer to this refund's own submission can fail it and release
+    // its amount. A lookup may run while that submission is still in flight,
+    // and "failed" there can mean "not seen yet", so it goes to manual review
+    // instead: the amount stays reserved and no second refund can start.
+    if (answer.state === "failed" && op === "submit")
+      return (await store.moveRefund(tenant, r.id, "failed", "provider", now)).refund;
+    if (answer.state === "failed")
+      return (await store.moveRefund(tenant, r.id, "manual_review", "provider", now)).refund;
+    if (answer.state === "manual")
+      return (await store.moveRefund(tenant, r.id, "manual_review", "provider", now)).refund;
+    return (await store.refund(tenant, r.id))!;
+  }
+  async function askRefund(r: Refund, op: "submit" | "lookup") {
+    const quote = await lookup(r.quoteId);
+    if (!quote) throw new Error("Unknown quote");
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<{ state: "unavailable" }>((resolve) => {
+      timer = setTimeout(() => resolve({ state: "unavailable" }), providerTimeoutMs);
+    });
+    try {
+      return await Promise.race([
+        registry.refund(op, quote, r.method, {
+          refundId: r.id,
+          transactionId: r.transactionId,
+          amountMinor: r.amountMinor,
+          currency: "USD",
+        }),
+        timeout,
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
   return {
+    // MG-51: settlements of a quote, so the merchant can refund extra ones.
+    settlements: (quoteId: string) => store.settlements(tenant, identifier(quoteId)),
+    refunds: (quoteId: string) => store.refunds(tenant, identifier(quoteId)),
+    getRefund: (id: string) => store.refund(tenant, identifier(id)),
+    // Start a refund the merchant approved, or resume it by request key. A
+    // method that cannot reverse a transfer goes to manual review.
+    async refund(input: RefundInput, requestKey: string): Promise<Refund> {
+      let r = await store.requestRefund(tenant, identifier(requestKey), input, Date.now());
+      if (r.state !== "requested") return r;
+      if (!registry.refundable(r.method))
+        return (await store.moveRefund(tenant, r.id, "manual_review", "merchant", Date.now())).refund;
+      // Claim the submission before any provider I/O: only one caller submits.
+      const claimed = await store.moveRefund(tenant, r.id, "submitted", "merchant", Date.now());
+      if (!claimed.changed) return claimed.refund;
+      r = claimed.refund;
+      return applyRefund(r, await askRefund(r, "submit"), "submit");
+    },
+    // A submitted refund whose answer was lost: ask the provider by refund ID.
+    async reconcileRefund(id: string): Promise<Refund> {
+      const r = await store.refund(tenant, identifier(id));
+      if (!r) throw new Error("Unknown refund");
+      if (r.state !== "submitted") return r;
+      return applyRefund(r, await askRefund(r, "lookup"), "lookup");
+    },
+    // An operator closes a manual review with evidence, such as the payment
+    // hash of returned sats or a USDC transfer hash.
+    async resolveManualRefund(
+      id: string,
+      outcome: "confirmed" | "failed",
+      evidence: { operator: string; reference: string },
+    ): Promise<Refund> {
+      const r = await store.refund(tenant, identifier(id));
+      if (!r) throw new Error("Unknown refund");
+      if (r.state !== "manual_review") throw new Error("Refund not in manual review");
+      return (
+        await store.moveRefund(tenant, r.id, outcome, "operator", Date.now(), {
+          kind: "manual",
+          reference: evidence.reference,
+          operator: evidence.operator,
+        })
+      ).refund;
+    },
     async dispatch(
       quoteId: string,
       method: string,

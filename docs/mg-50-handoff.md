@@ -17,15 +17,34 @@ MG_TEST_POSTGRES=postgres://… npm run handoff:kit -- --reviewer "<name>"
 
 The builder:
 
-1. packs the private archive (`npm pack`, never `npm publish`)
-2. installs it in a clean consumer with `better-sqlite3` and `pg`
-3. runs the acceptance suite and the restart recovery drill against the
+1. removes `dist` and builds fresh, so no stale build output enters the
+   archive
+2. packs the private archive (`npm pack`, never `npm publish`)
+3. installs it in a clean consumer with `better-sqlite3` and `pg`, and saves
+   that consumer's `npm ls --json --all`
+4. copies both examples with their imports rewritten to the package exports,
+   and checks that they resolve (esbuild bundle) and type-check (tsc) against
+   the installed archive
+5. runs the acceptance suite and the restart recovery drill against the
    installed archive, on SQLite and, when `MG_TEST_POSTGRES` points at a
    disposable database, on PostgreSQL
-4. writes the kit to `handoff/minutegate-<version>/` (ignored by git)
+6. writes the kit to `handoff/minutegate-<version>/` (ignored by git)
 
 Without `MG_TEST_POSTGRES`, the PostgreSQL runs are recorded as not run. A
 tree with uncommitted changes is flagged in `evidence/summary.json`.
+
+`--out` must name a directory inside `handoff/`. The builder writes a
+`.minutegate-kit` marker into every kit it makes, and refuses to replace an
+existing directory that has no marker.
+
+A failing run does not stop the builder. The run's output is redacted (IDs,
+start keys, transaction IDs and the database URL removed) and kept in
+`evidence/`, with a redacted tail of its error output. A run fails when it
+exits non-zero (the drill's summary has no fail count) or, for acceptance,
+when its summary shows a failed scenario, an unexplained collection or
+settlement, or a duplicate delivery. `summary.json` is still written, with
+`outcome: "fail"`; `SHA256SUMS` is not written, and the builder exits 1. A
+kit without `SHA256SUMS` is evidence of a failure, not a handoff.
 
 | Kit path | Contents |
 | --- | --- |
@@ -33,9 +52,11 @@ tree with uncommitted changes is flagged in `evidence/summary.json`.
 | `docs/CHANGELOG.md` | Version and changes |
 | `contracts/` | JSON schemas (`terms`, `quote`), the x402 v2 contract and redacted fixtures |
 | `docs/` | The SDK guide, this handoff note, the runbook and each method's notes |
-| `examples/` | Both example consumers: `merchant.ts` (server) and `client.ts` (payer) |
-| `evidence/` | Acceptance and drill output per store, and `summary.json` with commit, version, Node version, reviewer and outcomes |
-| `SHA256SUMS` | A checksum of every file in the kit |
+| `examples/merchant.ts` | The 0.2 merchant example: a host-resolved session issues a quote through `merchantService`, with a placeholder method that only answers pending. Its imports point at `minutegate/adapters`, `/server`, `/stores` and `/core`. |
+| `examples/client.ts` | The 0.1 PayPal sandbox payer (the two-terminal 0.1 flow, against the 0.1 example server, which is not in the kit). Its imports point at `minutegate`. It is not a 0.2 payer; the kit has no 0.2 payer example. |
+| `evidence/` | Acceptance and drill output per store, `consumer-npm-ls.json`, and `summary.json` with commit, version, Node version, reviewer, the examples check (imports rewritten, any left unmapped, resolves, type-checks) and outcomes |
+| `.minutegate-kit` | Marker that the builder made this directory |
+| `SHA256SUMS` | A checksum of every file in the kit; written only when every run passed |
 
 `npm run test:pack` also installs the archive twice, once as a pure JS
 consumer and once with SQLite, and checks the browser bundle.
@@ -77,20 +98,30 @@ each row's notes.
 
 | Test | MinuteGate result | Not covered here |
 | --- | --- | --- |
-| T01 Fresh checkout | Pass: one collection, one receipt, one delivery; another merchant sees nothing | Grant check, hold and pass count |
-| T02 Duplicate POST and parallel retries | Pass: one quote, one attempt, one collection; the same receipt after restart | Hold and confirmation codes |
+| T01 Fresh checkout | Pass: exactly one collection, one receipt and one delivered effect; another merchant sees nothing | Grant check, hold and pass count |
+| T02 Duplicate POST and parallel retries | Pass: one quote, one attempt, exactly one collection and one delivered effect; the same receipt after restart | Hold and confirmation codes |
 | T03 Wrong amount, method, destination or expiry | Pass: no receipt, no collection | Wrong customer, expired grant |
-| T04 Crash around provider response and booking commit | Pass: lost response and restart recover the same receipt; a delivery replayed after a crash has one effect. The recovery drill adds crashes before and after the provider call. | The booking commit itself |
-| T05 Two methods settle | Pass: one receipt, two settlements, one compensation case | The second settlement is recorded through the store, as the simulated ledger cannot charge a second method while the first is open |
-| T06 Delayed and out-of-order events | Pass: a replay is a no-op and state never regresses | |
-| T07 Lost stall, late payment, hold boundary | Pass: paid in time but seen late keeps the receipt; paid late opens a case; lost inventory opens a case | Stall release |
+| T04 Crash around provider response and booking commit | Pass: lost response and restart recover the same receipt, with exactly one collection; the delivery is seen again after a crash before acknowledgement (two deliveries seen) and has one effect. The recovery drill adds crashes before and after the provider call. | The booking commit itself |
+| T05 Two methods settle (run as two payments with method `sim`) | Pass: a second signed status event for the same attempt, with another transaction ID, goes through `ingest`: one receipt, two settlements, one `duplicate_settlement` case covering the extra one | Open item: the SDK has no path for a second method's payment while the first attempt is open (`begin` refuses another method), so a cross-method double payment is not exercised |
+| T06 Delayed and out-of-order events | Pass: reconciliation before the webhook adds nothing; a replay is a no-op; a stale event never regresses state; reconciliation after settlement does not re-settle (one settlement, no case) | |
+| T07 Lost stall, late payment, hold boundary | Pass (1-second holds): paid in time but seen late keeps the receipt; paid late opens a case and no receipt; lost inventory opens a case | Stall release |
 | T08 Method parity | Not run: card, Apple Pay, fallback, Lightning and Base USDC each need their own sandbox or test-network run | Everything |
-| T09 Cancellation and partial return | Pass: two partial returns within the collection; one over the cap refused; manual review closed by a named operator | Customer-facing status |
-| T10 Rollback with active checkouts | Pass: while paused, new quotes and attempts are refused, and events, delivery and refunds continue | Restoring the former checkout owner |
+| T09 Cancellation and partial return | Pass: exactly one collection; two partial returns within it; one over the cap refused; manual review closed by a named operator; a failed return frees its amount, which a new return uses, and the cap still refuses one more unit | Customer-facing status |
+| T10 Rollback with active checkouts | Pass: while paused, new quotes and attempts are refused, and events, delivery (one effect) and refunds continue | Restoring the former checkout owner |
+
+After the scenarios, the run checks the whole ledger and store. Every
+simulated collection must have a receipt. Every settlement of every quote the
+run created must be that quote's winning receipt or be listed in its
+compensation case. Every quote must have at most one delivered receipt ID,
+and only its own. The summary line reports `collections`, `unexplained`,
+`settlementsChecked`, `unexplainedSettlements`, `duplicateDeliveries` and
+`replayedDeliveries`, and the run exits 1 if any check fails.
 
 Each row in `evidence/acceptance-<store>.jsonl` records the method,
-environment, provider mode, counts and outcome. `evidence/summary.json`
-records the commit, version, archive integrity, Node version and reviewer.
+environment, provider mode, observed counts and outcome. A failed row records
+only the label of the step that failed and the error class, never the error
+text, which can quote IDs. `evidence/summary.json` records the commit,
+version, archive integrity, Node version and reviewer.
 
 ## Readiness: every method is blocked
 

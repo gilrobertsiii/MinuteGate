@@ -35,7 +35,13 @@ sprint, MG-41 to MG-51). Built and verified against simulated providers only.
 - **Operations** (MG-49, PR #27): `metrics`, a redacted `trace`, the `paused`
   rollback switch and an incident runbook.
 - **Handoff kit** (MG-50): the joint acceptance suite (`npm run acceptance`)
-  and the kit builder (`npm run handoff:kit`).
+  and the kit builder (`npm run handoff:kit`). Acceptance asserts one
+  collection per paid quote, a replayed delivery with one effect, and that
+  every settlement is a receipt or sits in a compensation case; failed rows
+  carry step labels only. The builder builds from a clean `dist`, writes only
+  under `handoff/` to directories it marked, keeps redacted evidence of a
+  failing run without checksums, and ships the examples with package-export
+  imports checked against the installed archive.
 
 ### Database migrations
 

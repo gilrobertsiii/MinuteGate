@@ -27,6 +27,7 @@ import {
   type RefundInput,
   type RefundState,
 } from "./refunds.js";
+import { metrics, trace, type Metrics } from "./ops.js";
 
 export interface BeginInput {
   quoteId: string;
@@ -97,6 +98,9 @@ export interface Store {
   refund(tenant: string, id: string): Promise<Refund | null>;
   refunds(tenant: string, quoteId: string): Promise<Refund[]>;
   settlements(tenant: string, quoteId: string): ReturnType<typeof listSettlements>;
+  // MG-49 operator evidence.
+  metrics(tenant: string, nowMs: number): Promise<Metrics>;
+  trace(tenant: string, by: { quoteId?: string; resourceId?: string }): ReturnType<typeof trace>;
 }
 type Row = Record<string, unknown>;
 export type Query = (
@@ -556,6 +560,8 @@ export function createStore(tx: Transaction): Store {
     refunds: (tenant, quoteId) => tx(tenant, (query) => listRefunds(query, tenant, quoteId)),
     settlements: (tenant, quoteId) =>
       tx(tenant, (query) => listSettlements(query, tenant, quoteId)),
+    metrics: (tenant, nowMs) => tx(tenant, (query) => metrics(query, tenant, nowMs)),
+    trace: (tenant, by) => tx(tenant, (query) => trace(query, tenant, by)),
     status(tenant, quoteId) {
       return tx(tenant, async (query) => {
         identifier(quoteId);

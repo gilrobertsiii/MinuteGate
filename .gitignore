@@ -8,3 +8,4 @@ dist/
 *.sqlite-shm
 
 minutegate-0.1-evidence.json
+handoff/

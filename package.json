@@ -70,7 +70,9 @@
     "verify:0.1": "node scripts/verify-0.1.mjs",
     "sandbox:stripe": "npm run build && node dist/examples/stripe-realbox.js",
     "test:pack": "npm run build && node scripts/test-pack.mjs",
-    "drill:recovery": "npm run build && node scripts/recovery-drill.mjs"
+    "drill:recovery": "npm run build && node scripts/recovery-drill.mjs",
+    "acceptance": "npm run build && node scripts/acceptance.mjs",
+    "handoff:kit": "rm -rf dist && npm run build && node scripts/handoff-kit.mjs"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^9.6.0",

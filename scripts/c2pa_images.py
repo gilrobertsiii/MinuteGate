@@ -42,6 +42,15 @@ ALLOWED_FAILURE_CODES: frozenset[str] = frozenset({"signingCredential.untrusted"
 
 XAI_PARENT_COMMON_NAME = "xAI Grok Imagine"
 
+# Self-signed web-asset cert (Security 18978). The private key is ephemeral and
+# deleted after signing; there is no TSA. C2PA then treats certificate expiry as
+# Invalid (signingCredential.expired), so the validity window must cover the
+# committed copies. One day was too short (QA Preview FAIL on PR #29).
+CERT_CN = "MinuteGate Web Assets (Self-Signed)"
+CERT_O = "MinuteGate"
+CERT_VALIDITY_DAYS = 5 * 365  # 1825 days
+MIN_CERT_REMAINING_DAYS = 365
+
 
 def variant_filename(jpeg_name: str, width: int, fmt: str) -> str:
     stem = jpeg_name.rsplit(".", 1)[0]

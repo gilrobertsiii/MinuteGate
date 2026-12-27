@@ -55,5 +55,5 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install --upgrade pip
-      - run: python -m pip install c2pa-python==0.39.2
+      - run: python -m pip install c2pa-python==0.39.2 cryptography
       - run: python scripts/verify-c2pa-images.py

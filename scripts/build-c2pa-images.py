@@ -30,6 +30,10 @@ from PIL import Image, features
 
 import c2pa
 from c2pa_images import (
+    CERT_CN,
+    CERT_O,
+    CERT_VALIDITY_DAYS,
+    MIN_CERT_REMAINING_DAYS,
     ROOT,
     SITE_IMAGES,
     SOURCE_JPEG_SHA256,
@@ -39,8 +43,6 @@ from c2pa_images import (
     variant_filename,
 )
 
-CERT_CN = "MinuteGate Web Assets (Self-Signed)"
-CERT_O = "MinuteGate"
 CLAIM_GENERATOR = {"name": "minutegate-web-assets", "version": "0.1.0"}
 
 AVIF_QUALITY = 50
@@ -100,7 +102,7 @@ def shred_file(path: Path) -> None:
     path.unlink()
 
 
-def generate_ephemeral_cert(directory: Path) -> tuple[Path, Path, str]:
+def generate_ephemeral_cert(directory: Path, validity_days: int) -> tuple[Path, Path, str]:
     directory.mkdir(parents=True, exist_ok=True)
     os.chmod(directory, stat.S_IRWXU)
     key_path = directory / "signing.key"
@@ -122,7 +124,7 @@ def generate_ephemeral_cert(directory: Path) -> tuple[Path, Path, str]:
         .public_key(key.public_key())
         .serial_number(x509.random_serial_number())
         .not_valid_before(now - timedelta(minutes=1))
-        .not_valid_after(now + timedelta(days=1))
+        .not_valid_after(now + timedelta(days=validity_days))
         .add_extension(
             x509.KeyUsage(
                 digital_signature=True,
@@ -233,6 +235,15 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Generate a self-signed cert+key in /tmp, sign, then delete them.",
     )
+    parser.add_argument(
+        "--cert-days",
+        type=int,
+        default=CERT_VALIDITY_DAYS,
+        help=(
+            f"Ephemeral certificate validity in days (default {CERT_VALIDITY_DAYS}). "
+            f"Must be at least {MIN_CERT_REMAINING_DAYS}."
+        ),
+    )
     return parser.parse_args()
 
 
@@ -246,8 +257,15 @@ def main() -> int:
     ephemeral_dir: Path | None = None
     fingerprint = None
     if args.ephemeral:
+        if args.cert_days < MIN_CERT_REMAINING_DAYS:
+            raise SystemExit(
+                f"--cert-days {args.cert_days} is below the CI floor of "
+                f"{MIN_CERT_REMAINING_DAYS} remaining days"
+            )
         ephemeral_dir = Path(tempfile.mkdtemp(prefix="minutegate-c2pa-", dir="/tmp"))
-        key_path, cert_path, fingerprint = generate_ephemeral_cert(ephemeral_dir)
+        key_path, cert_path, fingerprint = generate_ephemeral_cert(
+            ephemeral_dir, args.cert_days
+        )
         print(f"ephemeral cert dir {ephemeral_dir} (0700)")
         print(f"public cert SHA-256 (DER) {fingerprint}")
     else:

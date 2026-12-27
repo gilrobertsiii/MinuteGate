@@ -14,13 +14,18 @@ import json
 import os
 import re
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
+
+from cryptography import x509
 
 import c2pa
 from c2pa_images import (
     ALLOWED_ACTIONS,
     ALLOWED_FAILURE_CODES,
+    CERT_O,
+    MIN_CERT_REMAINING_DAYS,
     ROOT,
     SITE_IMAGES,
     SITE_INDEX,
@@ -39,7 +44,14 @@ SKIP_DIR_NAMES = {
 }
 
 KEY_SUFFIXES = {".pem", ".key", ".p12", ".pfx"}
-PRIVATE_KEY_NEEDLE = ("BEGIN " + "PRIVATE KEY").encode("ascii")
+# Split literals so this source file does not match its own key scan.
+PRIVATE_KEY_NEEDLES = (
+    ("BEGIN " + "PRIVATE KEY").encode("ascii"),
+    ("BEGIN " + "EC PRIVATE KEY").encode("ascii"),
+    ("BEGIN " + "RSA PRIVATE KEY").encode("ascii"),
+    ("BEGIN " + "OPENSSH PRIVATE KEY").encode("ascii"),
+    ("BEGIN " + "ENCRYPTED PRIVATE KEY").encode("ascii"),
+)
 
 
 def sha256_file(path: Path) -> str:
@@ -92,6 +104,74 @@ def ingredient_manifest_validated(results: dict[str, Any] | None) -> bool:
     return False
 
 
+def der_sequences(data: bytes) -> Iterable[bytes]:
+    i = 0
+    n = len(data)
+    while i + 2 < n:
+        if data[i] != 0x30:
+            i += 1
+            continue
+        tag = data[i + 1]
+        if tag < 0x80:
+            length = tag
+            hdr = 2
+        elif tag == 0x81 and i + 3 <= n:
+            length = data[i + 2]
+            hdr = 3
+        elif tag == 0x82 and i + 4 <= n:
+            length = int.from_bytes(data[i + 2 : i + 4], "big")
+            hdr = 4
+        else:
+            i += 1
+            continue
+        end = i + hdr + length
+        if end > n or length < 64:
+            i += 1
+            continue
+        yield data[i:end]
+        i += 1
+
+
+def minutegate_certs(path: Path) -> list[x509.Certificate]:
+    certs: list[x509.Certificate] = []
+    for blob in der_sequences(path.read_bytes()):
+        try:
+            cert = x509.load_der_x509_certificate(blob)
+        except ValueError:
+            continue
+        subject = cert.subject.rfc4514_string()
+        if CERT_O in subject:
+            certs.append(cert)
+    return certs
+
+
+def cert_not_after(cert: x509.Certificate) -> datetime:
+    after = getattr(cert, "not_valid_after_utc", None)
+    if isinstance(after, datetime):
+        return after
+    naive = cert.not_valid_after
+    if naive.tzinfo is None:
+        return naive.replace(tzinfo=timezone.utc)
+    return naive
+
+
+def check_cert_remaining(path: Path, rel: Path) -> list[str]:
+    problems: list[str] = []
+    certs = minutegate_certs(path)
+    if not certs:
+        return [f"{rel}: no MinuteGate signing certificate found in the file"]
+    now = datetime.now(timezone.utc)
+    floor = now + timedelta(days=MIN_CERT_REMAINING_DAYS)
+    for cert in certs:
+        not_after = cert_not_after(cert)
+        if not_after < floor:
+            problems.append(
+                f"{rel}: signing cert expires {not_after.isoformat()} "
+                f"(need at least {MIN_CERT_REMAINING_DAYS} days remaining)"
+            )
+    return problems
+
+
 def parent_ingredients(manifest: dict[str, Any]) -> list[dict[str, Any]]:
     return [
         item
@@ -117,7 +197,7 @@ def check_no_keys() -> list[str]:
             sample = path.read_bytes()[: 64 * 1024]
         except OSError:
             continue
-        if PRIVATE_KEY_NEEDLE in sample:
+        if any(needle in sample for needle in PRIVATE_KEY_NEEDLES):
             problems.append(f"private key material in {path.relative_to(ROOT)}")
     return problems
 
@@ -187,6 +267,8 @@ def check_c2pa_file(path: Path, *, require_derived_actions: bool) -> list[str]:
                 problems.append(f"{rel}: signer subject missing MinuteGate ({subject!r})")
             if re.search(r"llc", subject, re.IGNORECASE):
                 problems.append(f"{rel}: signer subject must not contain LLC ({subject!r})")
+
+            problems.extend(check_cert_remaining(path, rel))
 
             if not ingredient_manifest_validated(results):
                 problems.append(f"{rel}: missing ingredient.manifest.validated on parent")

@@ -102,7 +102,21 @@ def shred_file(path: Path) -> None:
     path.unlink()
 
 
-def generate_ephemeral_cert(directory: Path, validity_days: int) -> tuple[Path, Path, str]:
+def cert_der_fingerprint(cert: x509.Certificate) -> str:
+    return hashlib.sha256(cert.public_bytes(serialization.Encoding.DER)).hexdigest()
+
+
+def print_signing_cert(cert: x509.Certificate) -> str:
+    fingerprint = cert_der_fingerprint(cert)
+    print(f"signing cert SHA-256 (DER) {fingerprint}")
+    print(f"not_valid_before {cert.not_valid_before_utc.isoformat()}")
+    print(f"not_valid_after {cert.not_valid_after_utc.isoformat()}")
+    return fingerprint
+
+
+def generate_ephemeral_cert(
+    directory: Path, validity_days: int
+) -> tuple[Path, Path, x509.Certificate]:
     directory.mkdir(parents=True, exist_ok=True)
     os.chmod(directory, stat.S_IRWXU)
     key_path = directory / "signing.key"
@@ -116,6 +130,8 @@ def generate_ephemeral_cert(directory: Path, validity_days: int) -> tuple[Path, 
         ]
     )
     now = datetime.now(timezone.utc)
+    not_valid_before = now - timedelta(minutes=1)
+    not_valid_after = now + timedelta(days=validity_days)
     ski = x509.SubjectKeyIdentifier.from_public_key(key.public_key())
     cert = (
         x509.CertificateBuilder()
@@ -123,8 +139,8 @@ def generate_ephemeral_cert(directory: Path, validity_days: int) -> tuple[Path, 
         .issuer_name(subject)
         .public_key(key.public_key())
         .serial_number(x509.random_serial_number())
-        .not_valid_before(now - timedelta(minutes=1))
-        .not_valid_after(now + timedelta(days=validity_days))
+        .not_valid_before(not_valid_before)
+        .not_valid_after(not_valid_after)
         .add_extension(
             x509.KeyUsage(
                 digital_signature=True,
@@ -163,8 +179,7 @@ def generate_ephemeral_cert(directory: Path, validity_days: int) -> tuple[Path, 
     cert_path.write_bytes(cert_bytes)
     os.chmod(cert_path, stat.S_IRUSR | stat.S_IWUSR)
 
-    der_fingerprint = hashlib.sha256(cert.public_bytes(serialization.Encoding.DER)).hexdigest()
-    return key_path, cert_path, der_fingerprint
+    return key_path, cert_path, cert
 
 
 def make_signer(cert_path: Path, key_path: Path) -> c2pa.Signer:
@@ -255,7 +270,6 @@ def main() -> int:
     require_untouched_jpegs()
 
     ephemeral_dir: Path | None = None
-    fingerprint = None
     if args.ephemeral:
         if args.cert_days < MIN_CERT_REMAINING_DAYS:
             raise SystemExit(
@@ -263,11 +277,11 @@ def main() -> int:
                 f"{MIN_CERT_REMAINING_DAYS} remaining days"
             )
         ephemeral_dir = Path(tempfile.mkdtemp(prefix="minutegate-c2pa-", dir="/tmp"))
-        key_path, cert_path, fingerprint = generate_ephemeral_cert(
+        key_path, cert_path, signing_cert = generate_ephemeral_cert(
             ephemeral_dir, args.cert_days
         )
         print(f"ephemeral cert dir {ephemeral_dir} (0700)")
-        print(f"public cert SHA-256 (DER) {fingerprint}")
+        print_signing_cert(signing_cert)
     else:
         if not args.key or not args.cert:
             raise SystemExit("pass --ephemeral, or both --key and --cert (or C2PA_PRIVATE_KEY / C2PA_SIGN_CERT)")
@@ -275,12 +289,8 @@ def main() -> int:
         cert_path = resolve_outside_repo(Path(args.cert), "certificate")
         if not key_path.is_file() or not cert_path.is_file():
             raise SystemExit("key and cert paths must exist")
-        fingerprint = hashlib.sha256(
-            x509.load_pem_x509_certificate(cert_path.read_bytes()).public_bytes(
-                serialization.Encoding.DER
-            )
-        ).hexdigest()
-        print(f"public cert SHA-256 (DER) {fingerprint}")
+        signing_cert = x509.load_pem_x509_certificate(cert_path.read_bytes())
+        print_signing_cert(signing_cert)
 
     work_dir = Path(tempfile.mkdtemp(prefix="minutegate-c2pa-work-", dir="/tmp"))
     context = c2pa.Context.from_dict({"builder": {"thumbnail": {"enabled": False}}})

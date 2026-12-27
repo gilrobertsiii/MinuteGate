@@ -14,23 +14,27 @@ import json
 import os
 import re
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
 from cryptography import x509
+from cryptography.hazmat.primitives import serialization
+from cryptography.x509.oid import NameOID
 
 import c2pa
 from c2pa_images import (
     ALLOWED_ACTIONS,
     ALLOWED_FAILURE_CODES,
+    CERT_CN,
     CERT_O,
-    MIN_CERT_REMAINING_DAYS,
     ROOT,
     SITE_IMAGES,
     SITE_INDEX,
     SOURCE_JPEG_SHA256,
     XAI_PARENT_COMMON_NAME,
+    cert_policy_problems,
+    expected_cert_subject,
     expected_variant_names,
 )
 
@@ -44,14 +48,9 @@ SKIP_DIR_NAMES = {
 }
 
 KEY_SUFFIXES = {".pem", ".key", ".p12", ".pfx"}
-# Split literals so this source file does not match its own key scan.
-PRIVATE_KEY_NEEDLES = (
-    ("BEGIN " + "PRIVATE KEY").encode("ascii"),
-    ("BEGIN " + "EC PRIVATE KEY").encode("ascii"),
-    ("BEGIN " + "RSA PRIVATE KEY").encode("ascii"),
-    ("BEGIN " + "OPENSSH PRIVATE KEY").encode("ascii"),
-    ("BEGIN " + "ENCRYPTED PRIVATE KEY").encode("ascii"),
-)
+# Full-file PEM private-key scan. The character class keeps this source from
+# matching itself. Covers PRIVATE KEY, EC/RSA/DSA/OPENSSH/ENCRYPTED PRIVATE KEY.
+PRIVATE_KEY_PEM_RE = re.compile(b"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
 
 
 def sha256_file(path: Path) -> str:
@@ -145,31 +144,77 @@ def minutegate_certs(path: Path) -> list[x509.Certificate]:
     return certs
 
 
+def aware_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value
+
+
+def cert_not_before(cert: x509.Certificate) -> datetime:
+    utc = getattr(cert, "not_valid_before_utc", None)
+    if isinstance(utc, datetime):
+        return utc
+    return aware_utc(cert.not_valid_before)
+
+
 def cert_not_after(cert: x509.Certificate) -> datetime:
-    after = getattr(cert, "not_valid_after_utc", None)
-    if isinstance(after, datetime):
-        return after
-    naive = cert.not_valid_after
-    if naive.tzinfo is None:
-        return naive.replace(tzinfo=timezone.utc)
-    return naive
+    utc = getattr(cert, "not_valid_after_utc", None)
+    if isinstance(utc, datetime):
+        return utc
+    return aware_utc(cert.not_valid_after)
 
 
-def check_cert_remaining(path: Path, rel: Path) -> list[str]:
+def cert_der_fingerprint(cert: x509.Certificate) -> str:
+    return hashlib.sha256(cert.public_bytes(serialization.Encoding.DER)).hexdigest()
+
+
+def cert_cn_o(cert: x509.Certificate) -> tuple[str, str]:
+    cn_attrs = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+    o_attrs = cert.subject.get_attributes_for_oid(NameOID.ORGANIZATION_NAME)
+    cn = str(cn_attrs[0].value) if cn_attrs else ""
+    org = str(o_attrs[0].value) if o_attrs else ""
+    return cn, org
+
+
+def check_signing_certs(
+    path: Path, rel: Path
+) -> tuple[list[str], list[dict[str, Any]]]:
     problems: list[str] = []
+    extracted: list[dict[str, Any]] = []
     certs = minutegate_certs(path)
     if not certs:
-        return [f"{rel}: no MinuteGate signing certificate found in the file"]
+        return [f"{rel}: no MinuteGate signing certificate found in the file"], []
     now = datetime.now(timezone.utc)
-    floor = now + timedelta(days=MIN_CERT_REMAINING_DAYS)
+    unique: dict[str, dict[str, Any]] = {}
     for cert in certs:
+        fingerprint = cert_der_fingerprint(cert)
+        if fingerprint in unique:
+            continue
+        cn, org = cert_cn_o(cert)
+        not_before = cert_not_before(cert)
         not_after = cert_not_after(cert)
-        if not_after < floor:
-            problems.append(
-                f"{rel}: signing cert expires {not_after.isoformat()} "
-                f"(need at least {MIN_CERT_REMAINING_DAYS} days remaining)"
+        unique[fingerprint] = {
+            "fingerprint": fingerprint,
+            "not_valid_before": not_before,
+            "not_valid_after": not_after,
+            "common_name": cn,
+            "organization": org,
+        }
+        problems.extend(
+            cert_policy_problems(
+                common_name=cn,
+                organization=org,
+                not_valid_before=not_before,
+                not_valid_after=not_after,
+                now=now,
+                label=str(rel),
             )
-    return problems
+        )
+    if len(unique) != 1:
+        problems.append(
+            f"{rel}: multiple MinuteGate cert fingerprints {sorted(unique)}"
+        )
+    return problems, list(unique.values())
 
 
 def parent_ingredients(manifest: dict[str, Any]) -> list[dict[str, Any]]:
@@ -194,10 +239,10 @@ def check_no_keys() -> list[str]:
             problems.append(f"forbidden key/cert filename: {path.relative_to(ROOT)}")
             continue
         try:
-            sample = path.read_bytes()[: 64 * 1024]
+            sample = path.read_bytes()
         except OSError:
             continue
-        if any(needle in sample for needle in PRIVATE_KEY_NEEDLES):
+        if PRIVATE_KEY_PEM_RE.search(sample):
             problems.append(f"private key material in {path.relative_to(ROOT)}")
     return problems
 
@@ -217,13 +262,16 @@ def check_source_jpegs() -> list[str]:
     return problems
 
 
-def check_c2pa_file(path: Path, *, require_derived_actions: bool) -> list[str]:
+def check_c2pa_file(
+    path: Path, *, require_derived_actions: bool
+) -> tuple[list[str], list[dict[str, Any]]]:
     problems: list[str] = []
+    extracted: list[dict[str, Any]] = []
     rel = path.relative_to(ROOT)
     try:
         reader = c2pa.Reader(str(path))
     except Exception as exc:  # noqa: BLE001 — surface SDK parse errors
-        return [f"{rel}: c2pa reader failed: {exc}"]
+        return [f"{rel}: c2pa reader failed: {exc}"], []
 
     with reader:
         state = reader.get_validation_state()
@@ -250,7 +298,7 @@ def check_c2pa_file(path: Path, *, require_derived_actions: bool) -> list[str]:
         active = reader.get_active_manifest()
         if not active:
             problems.append(f"{rel}: no active manifest")
-            return problems
+            return problems, extracted
 
         if require_derived_actions:
             actions = collect_actions(active)
@@ -259,16 +307,21 @@ def check_c2pa_file(path: Path, *, require_derived_actions: bool) -> list[str]:
                     f"{rel}: actions {sorted(actions)} != {sorted(ALLOWED_ACTIONS)}"
                 )
             sig = active.get("signature_info") or {}
-            subject = " ".join(
-                str(sig.get(key) or "")
-                for key in ("common_name", "issuer", "cert_common_name")
-            )
-            if "MinuteGate" not in subject:
-                problems.append(f"{rel}: signer subject missing MinuteGate ({subject!r})")
-            if re.search(r"llc", subject, re.IGNORECASE):
-                problems.append(f"{rel}: signer subject must not contain LLC ({subject!r})")
+            common_name = str(sig.get("common_name") or "")
+            issuer = str(sig.get("issuer") or "")
+            if common_name != CERT_CN or issuer != CERT_O:
+                problems.append(
+                    f"{rel}: signer subject CN={common_name!r}, O={issuer!r} "
+                    f"!= {expected_cert_subject()}"
+                )
+            if re.search(r"llc", f"{common_name} {issuer}", re.IGNORECASE):
+                problems.append(
+                    f"{rel}: signer subject must not contain LLC "
+                    f"(CN={common_name!r}, O={issuer!r})"
+                )
 
-            problems.extend(check_cert_remaining(path, rel))
+            cert_problems, extracted = check_signing_certs(path, rel)
+            problems.extend(cert_problems)
 
             if not ingredient_manifest_validated(results):
                 problems.append(f"{rel}: missing ingredient.manifest.validated on parent")
@@ -305,7 +358,7 @@ def check_c2pa_file(path: Path, *, require_derived_actions: bool) -> list[str]:
                 if extra_delta:
                     problems.append(f"{rel}: ingredient delta failures {extra_delta}")
 
-    return problems
+    return problems, extracted
 
 
 def main() -> int:
@@ -342,13 +395,15 @@ def main() -> int:
 
     checked: set[Path] = set()
     passed = 0
+    extracted_certs: list[dict[str, Any]] = []
 
     for name in expected:
         path = SITE_IMAGES / name
         if not path.is_file():
             continue
-        file_problems = check_c2pa_file(path, require_derived_actions=True)
+        file_problems, file_certs = check_c2pa_file(path, require_derived_actions=True)
         checked.add(path)
+        extracted_certs.extend(file_certs)
         if file_problems:
             problems.extend(file_problems)
         else:
@@ -365,8 +420,9 @@ def main() -> int:
         jpeg = path.suffix.lower() in {".jpg", ".jpeg"}
         if not (derived or jpeg):
             continue
-        file_problems = check_c2pa_file(path, require_derived_actions=derived)
+        file_problems, file_certs = check_c2pa_file(path, require_derived_actions=derived)
         checked.add(path)
+        extracted_certs.extend(file_certs)
         if file_problems:
             problems.extend(file_problems)
         else:
@@ -374,7 +430,25 @@ def main() -> int:
                 passed += 1
             print(f"PASS  {path.relative_to(ROOT)} (index.html)")
 
+    fingerprints = {item["fingerprint"] for item in extracted_certs}
+    if len(extracted_certs) != 42:
+        problems.append(
+            f"extracted MinuteGate signing certs from {len(extracted_certs)}/42 variants"
+        )
+    if fingerprints and len(fingerprints) != 1:
+        problems.append(
+            f"variants signed by {len(fingerprints)} distinct certs: {sorted(fingerprints)}"
+        )
+
     print()
+    if extracted_certs:
+        sample = extracted_certs[0]
+        remaining = sample["not_valid_after"] - datetime.now(timezone.utc)
+        print(f"signing cert SHA-256 (DER) {sample['fingerprint']}")
+        print(f"not_valid_before {sample['not_valid_before'].isoformat()}")
+        print(f"not_valid_after {sample['not_valid_after'].isoformat()}")
+        print(f"remaining validity days {remaining.days}")
+        print(f"subject {expected_cert_subject()}")
     print(f"source JPEGs checked: {len(SOURCE_JPEG_SHA256)}")
     print(f"AVIF/WebP variants: {len(on_disk_variants)} on disk, {passed} C2PA PASS")
     if problems:

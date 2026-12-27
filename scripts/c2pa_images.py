@@ -6,6 +6,7 @@ match the responsive srcset used on MinuteGate PR #17 (42 AVIF/WebP copies).
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -45,11 +46,54 @@ XAI_PARENT_COMMON_NAME = "xAI Grok Imagine"
 # Self-signed web-asset cert (Security 18978). The private key is ephemeral and
 # deleted after signing; there is no TSA. C2PA then treats certificate expiry as
 # Invalid (signingCredential.expired), so the validity window must cover the
-# committed copies. One day was too short (QA Preview FAIL on PR #29).
+# committed copies. One day was too short (QA Preview FAIL 18990 / Debug 18993).
+# CISO approved a 3650-day (10-year) offline self-signed X.509 v3 lifetime.
 CERT_CN = "MinuteGate Web Assets (Self-Signed)"
 CERT_O = "MinuteGate"
-CERT_VALIDITY_DAYS = 5 * 365  # 1825 days
+CERT_VALIDITY_DAYS = 3650
+MIN_CERT_LIFETIME_DAYS = 365
 MIN_CERT_REMAINING_DAYS = 365
+
+
+def expected_cert_subject() -> str:
+    return f"CN={CERT_CN}, O={CERT_O}"
+
+
+def cert_policy_problems(
+    *,
+    common_name: str,
+    organization: str,
+    not_valid_before: datetime,
+    not_valid_after: datetime,
+    now: datetime | None = None,
+    label: str = "signing cert",
+) -> list[str]:
+    """Fail closed on subject, total lifetime, and remaining validity.
+
+    A 1-day cert fails immediately even while now < not_valid_after.
+    """
+    now = now or datetime.now(timezone.utc)
+    problems: list[str] = []
+    if common_name != CERT_CN or organization != CERT_O:
+        problems.append(
+            f"{label}: subject CN={common_name!r}, O={organization!r} "
+            f"!= {expected_cert_subject()}"
+        )
+    joined = f"{common_name} {organization}"
+    if "llc" in joined.lower():
+        problems.append(f"{label}: signer subject must not contain LLC ({joined!r})")
+    lifetime = not_valid_after - not_valid_before
+    if lifetime < timedelta(days=MIN_CERT_LIFETIME_DAYS):
+        problems.append(
+            f"{label}: cert lifetime {lifetime} is below {MIN_CERT_LIFETIME_DAYS} days"
+        )
+    remaining = not_valid_after - now
+    if remaining < timedelta(days=MIN_CERT_REMAINING_DAYS):
+        problems.append(
+            f"{label}: signing cert expires {not_valid_after.isoformat()} "
+            f"(need at least {MIN_CERT_REMAINING_DAYS} days remaining; have {remaining})"
+        )
+    return problems
 
 
 def variant_filename(jpeg_name: str, width: int, fmt: str) -> str:

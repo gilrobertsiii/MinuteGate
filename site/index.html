@@ -91,9 +91,39 @@
             <picture>
               <source
                 media="(min-width: 768px)"
+                type="image/avif"
+                srcset="images/mg-hero-desktop-640.avif 640w, images/mg-hero-desktop-960.avif 960w, images/mg-hero-desktop-1280.avif 1280w, images/mg-hero-desktop-1792.avif 1792w"
+                sizes="(min-width: 1080px) 448px, (min-width: 900px) calc(52.4vw - 117px), calc(100vw - 120px)"
+                width="1792"
+                height="1008"
+              />
+              <source
+                media="(min-width: 768px)"
+                type="image/webp"
+                srcset="images/mg-hero-desktop-640.webp 640w, images/mg-hero-desktop-960.webp 960w, images/mg-hero-desktop-1280.webp 1280w, images/mg-hero-desktop-1792.webp 1792w"
+                sizes="(min-width: 1080px) 448px, (min-width: 900px) calc(52.4vw - 117px), calc(100vw - 120px)"
+                width="1792"
+                height="1008"
+              />
+              <source
+                media="(min-width: 768px)"
                 srcset="images/mg-hero-desktop.jpg"
                 width="1792"
                 height="1008"
+              />
+              <source
+                type="image/avif"
+                srcset="images/mg-hero-mobile-480.avif 480w, images/mg-hero-mobile-768.avif 768w, images/mg-hero-mobile-1008.avif 1008w"
+                sizes="calc(100vw - 120px)"
+                width="1008"
+                height="1792"
+              />
+              <source
+                type="image/webp"
+                srcset="images/mg-hero-mobile-480.webp 480w, images/mg-hero-mobile-768.webp 768w, images/mg-hero-mobile-1008.webp 1008w"
+                sizes="calc(100vw - 120px)"
+                width="1008"
+                height="1792"
               />
               <img
                 class="site-img"
@@ -153,15 +183,27 @@
           </ol>
           <div class="split split--spaced-top">
             <figure>
-              <img
-                class="site-img ratio-2-3"
-                src="images/mg-how-it-works.jpg"
-                width="1152"
-                height="1728"
-                alt="Abstract illustration: green and orange ribbons emerging from a black cube and passing through an orange gate frame."
-                loading="lazy"
-                decoding="async"
-              />
+              <picture>
+                <source
+                  type="image/avif"
+                  srcset="images/mg-how-it-works-480.avif 480w, images/mg-how-it-works-800.avif 800w, images/mg-how-it-works-1152.avif 1152w"
+                  sizes="(min-width: 1080px) 424px, (min-width: 900px) calc(50vw - 116px), calc(100vw - 120px)"
+                />
+                <source
+                  type="image/webp"
+                  srcset="images/mg-how-it-works-480.webp 480w, images/mg-how-it-works-800.webp 800w, images/mg-how-it-works-1152.webp 1152w"
+                  sizes="(min-width: 1080px) 424px, (min-width: 900px) calc(50vw - 116px), calc(100vw - 120px)"
+                />
+                <img
+                  class="site-img ratio-2-3"
+                  src="images/mg-how-it-works.jpg"
+                  width="1152"
+                  height="1728"
+                  alt="Abstract illustration: green and orange ribbons emerging from a black cube and passing through an orange gate frame."
+                  loading="lazy"
+                  decoding="async"
+                />
+              </picture>
               <figcaption class="img-caption">AI concept · Created with Grok</figcaption>
             </figure>
             <div>
@@ -213,15 +255,27 @@ GET https://api.example.test/v1/resource
             </div>
           </div>
           <figure>
-            <img
-              class="site-img ratio-1-1"
-              src="images/mg-per-minute.jpg"
-              width="1408"
-              height="1408"
-              alt="Abstract illustration: a circular ring with tick marks and a green segment, crossed by a diagonal green and orange band."
-              loading="lazy"
-              decoding="async"
-            />
+            <picture>
+              <source
+                type="image/avif"
+                srcset="images/mg-per-minute-480.avif 480w, images/mg-per-minute-800.avif 800w, images/mg-per-minute-1120.avif 1120w, images/mg-per-minute-1408.avif 1408w"
+                sizes="(min-width: 1080px) 424px, (min-width: 900px) calc(50vw - 116px), calc(100vw - 120px)"
+              />
+              <source
+                type="image/webp"
+                srcset="images/mg-per-minute-480.webp 480w, images/mg-per-minute-800.webp 800w, images/mg-per-minute-1120.webp 1120w, images/mg-per-minute-1408.webp 1408w"
+                sizes="(min-width: 1080px) 424px, (min-width: 900px) calc(50vw - 116px), calc(100vw - 120px)"
+              />
+              <img
+                class="site-img ratio-1-1"
+                src="images/mg-per-minute.jpg"
+                width="1408"
+                height="1408"
+                alt="Abstract illustration: a circular ring with tick marks and a green segment, crossed by a diagonal green and orange band."
+                loading="lazy"
+                decoding="async"
+              />
+            </picture>
             <figcaption class="img-caption">AI concept · Created with Grok</figcaption>
           </figure>
         </div>
@@ -230,15 +284,27 @@ GET https://api.example.test/v1/resource
       <section class="section section--ink" aria-labelledby="agents-heading">
         <div class="container split">
           <figure>
-            <img
-              class="site-img ratio-1-1"
-              src="images/mg-agents.jpg"
-              width="1408"
-              height="1408"
-              alt="Abstract illustration: a white line from a sphere through an orange gate, splitting toward a cube and a green cylinder with tick-mark rings."
-              loading="lazy"
-              decoding="async"
-            />
+            <picture>
+              <source
+                type="image/avif"
+                srcset="images/mg-agents-480.avif 480w, images/mg-agents-800.avif 800w, images/mg-agents-1120.avif 1120w, images/mg-agents-1408.avif 1408w"
+                sizes="(min-width: 1080px) 424px, (min-width: 900px) calc(50vw - 116px), calc(100vw - 120px)"
+              />
+              <source
+                type="image/webp"
+                srcset="images/mg-agents-480.webp 480w, images/mg-agents-800.webp 800w, images/mg-agents-1120.webp 1120w, images/mg-agents-1408.webp 1408w"
+                sizes="(min-width: 1080px) 424px, (min-width: 900px) calc(50vw - 116px), calc(100vw - 120px)"
+              />
+              <img
+                class="site-img ratio-1-1"
+                src="images/mg-agents.jpg"
+                width="1408"
+                height="1408"
+                alt="Abstract illustration: a white line from a sphere through an orange gate, splitting toward a cube and a green cylinder with tick-mark rings."
+                loading="lazy"
+                decoding="async"
+              />
+            </picture>
             <figcaption class="img-caption">AI concept · Created with Grok</figcaption>
           </figure>
           <div>
@@ -290,15 +356,27 @@ GET https://api.example.test/v1/resource
             </p>
           </div>
           <figure>
-            <img
-              class="site-img ratio-2-3"
-              src="images/mg-open-source.jpg"
-              width="1152"
-              height="1728"
-              alt="Abstract illustration: a lime-green ribbon winding through interlocking navy and orange blocks with a minute-tick disk."
-              loading="lazy"
-              decoding="async"
-            />
+            <picture>
+              <source
+                type="image/avif"
+                srcset="images/mg-open-source-480.avif 480w, images/mg-open-source-800.avif 800w, images/mg-open-source-1152.avif 1152w"
+                sizes="(min-width: 1080px) 424px, (min-width: 900px) calc(50vw - 116px), calc(100vw - 120px)"
+              />
+              <source
+                type="image/webp"
+                srcset="images/mg-open-source-480.webp 480w, images/mg-open-source-800.webp 800w, images/mg-open-source-1152.webp 1152w"
+                sizes="(min-width: 1080px) 424px, (min-width: 900px) calc(50vw - 116px), calc(100vw - 120px)"
+              />
+              <img
+                class="site-img ratio-2-3"
+                src="images/mg-open-source.jpg"
+                width="1152"
+                height="1728"
+                alt="Abstract illustration: a lime-green ribbon winding through interlocking navy and orange blocks with a minute-tick disk."
+                loading="lazy"
+                decoding="async"
+              />
+            </picture>
             <figcaption class="img-caption">AI concept · Created with Grok</figcaption>
           </figure>
         </div>
@@ -391,6 +469,7 @@ GET https://api.example.test/v1/resource
             >Apache-2.0 License</a
           >.
         </p>
+        <p class="footer-meta">Concept illustrations created with Grok.</p>
         <p class="footer-meta footer-trademark">
           PayPal and Venmo are trademarks of PayPal, Inc. Not affiliated with or endorsed by
           PayPal.

@@ -127,3 +127,41 @@ test("every image the site references exists", () => {
     }
   }
 });
+
+test("home page keeps Grok captions, JPEG fallbacks, picture variants, and footer credit", () => {
+  const html = readText("index.html");
+  assert.equal(
+    [...html.matchAll(/AI concept · Created with Grok/g)].length,
+    5,
+    "five Grok captions remain"
+  );
+  assert.match(html, /Concept illustrations created with Grok\./);
+
+  const jpegFallbacks = [
+    "images/mg-hero-desktop.jpg",
+    "images/mg-hero-mobile.jpg",
+    "images/mg-how-it-works.jpg",
+    "images/mg-per-minute.jpg",
+    "images/mg-agents.jpg",
+    "images/mg-open-source.jpg",
+  ];
+  for (const jpeg of jpegFallbacks) {
+    assert.ok(
+      html.includes(`src="${jpeg}"`) || html.includes(`srcset="${jpeg}"`),
+      `${jpeg} remains a JPEG fallback`
+    );
+  }
+
+  const stems = [
+    "mg-hero-desktop",
+    "mg-hero-mobile",
+    "mg-how-it-works",
+    "mg-per-minute",
+    "mg-agents",
+    "mg-open-source",
+  ];
+  for (const stem of stems) {
+    assert.match(html, new RegExp(`type="image/avif"[\\s\\S]{0,400}srcset="images/${stem}-`));
+    assert.match(html, new RegExp(`type="image/webp"[\\s\\S]{0,400}srcset="images/${stem}-`));
+  }
+});

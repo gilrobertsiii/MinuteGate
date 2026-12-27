@@ -85,7 +85,8 @@ MG-46 adds x402 v2 USDC on Base Sepolia with MG-8 gate 8 (see
 docs/mg-46-usdc.md). MG-42 adds read-only verification of merchant-created
 Stripe Embedded Checkout test sessions (see docs/mg-42-stripe.md). PayPal and
 the refund ledger is MG-51 (see docs/mg-51-refunds.md). MG-49 adds operator metrics, a
-redacted checkout trace and the pause switch (see docs/mg-49-runbook.md). PayPal is MG-45. Dispatch is a low-level contract test facility,
+redacted checkout trace and the pause switch (see docs/mg-49-runbook.md). MG-50 adds the
+joint acceptance suite and the handoff kit (see docs/mg-50-handoff.md). PayPal is MG-45. Dispatch is a low-level contract test facility,
 not an exactly-once collection mechanism. Only use synthetic, side-effect-free
 test actions until the durable orchestration exists.
 

@@ -13,3 +13,4 @@ __pycache__/
 *.key
 
 minutegate-0.1-evidence.json
+handoff/

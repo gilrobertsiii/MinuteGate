@@ -1014,6 +1014,8 @@ test("a malformed chain read is unavailable, never 'no payment', even after vali
     ["bad value", (t) => ({ ...t, value: "55.00" })],
     ["bad timestamp", (t) => ({ ...t, timestampMs: "now" })],
     ["zero timestamp", (t) => ({ ...t, timestampMs: 0 })],
+    // A failed transfer still needs its timestamp (docs/mg-46-usdc.md).
+    ["failed transfer without a timestamp", (t) => ({ ...t, success: false, timestampMs: undefined })],
   ];
   for (const [name, change] of garbles) {
     garble = change;

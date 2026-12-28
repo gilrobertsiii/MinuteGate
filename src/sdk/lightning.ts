@@ -309,6 +309,9 @@ export function lightningAdapter(options: LightningOptions): LightningAdapter {
     allowPrivateHosts = false,
   } = options;
   if (!testNetworks.includes(network)) throw new Error("Live Lightning disabled");
+  // Only a real boolean turns the egress check off: a "false" string or a
+  // stray 1 from a config file must not open the SSRF guard.
+  if (typeof allowPrivateHosts !== "boolean") throw new Error("Invalid allowPrivateHosts");
   if (typeof secret !== "string" || secret.length < 32)
     throw new Error("Secret too short");
   if (node && node.network !== network) throw new Error("Node network mismatch");
@@ -378,7 +381,7 @@ export function lightningAdapter(options: LightningOptions): LightningAdapter {
   // re-binds its DNS between the two lookups is a residual risk that a live
   // adapter must close by pinning the checked address (docs/pre-live-checklist.md).
   async function egress(url: URL) {
-    if (allowPrivateHosts) return;
+    if (allowPrivateHosts === true) return;
     const host = url.hostname.replace(/^\[|\]$/g, "");
     let addresses: readonly string[];
     try {

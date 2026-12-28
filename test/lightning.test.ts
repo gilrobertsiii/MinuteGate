@@ -985,6 +985,26 @@ test("Lightning Address egress: private, loopback, link-local and metadata addre
   assert.deepEqual(await open.ln.actions.initiate!(await open.quote(), "mgk_open"), { status: "pending" });
 });
 
+test("allowPrivateHosts must be a boolean; any other value is refused at construction", async (t) => {
+  for (const value of ["true", "false", 1, 0, {}, null])
+    await assert.rejects(
+      setup(t, { allowPrivateHosts: value as unknown as boolean }),
+      /Invalid allowPrivateHosts/,
+      String(value),
+    );
+  // Absent or false keeps the guard on; only true turns it off.
+  for (const value of [undefined, false]) {
+    const { payees } = addressHost(t);
+    const { ln, quote } = await setup(t, {
+      node: undefined,
+      payees,
+      resolveHost: async () => ["127.0.0.1"],
+      allowPrivateHosts: value,
+    });
+    assert.deepEqual(await ln.actions.initiate!(await quote(), "mgk_guard"), { status: "unavailable" }, String(value));
+  }
+});
+
 test("isPublicAddress keeps public IPv4 and IPv6, including mapped public IPv4", async () => {
   const { isPublicAddress } = await import("../src/sdk/lightning.js");
   for (const a of [

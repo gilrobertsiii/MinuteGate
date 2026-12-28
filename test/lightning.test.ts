@@ -1054,6 +1054,32 @@ test("Lightning Address: min and max sendable must be integers in order before B
   }
 });
 
+test("pay request parse: non-integer or out-of-order sendable bounds are an invalid pay request, never a BigInt error", async () => {
+  const { readPayRequest } = await import("../src/sdk/lnurl.js");
+  const base = { tag: "payRequest", callback: "https://host.example/cb", metadata: "[]", minSendable: 1000, maxSendable: 100000000000 };
+  const msat = 5000n;
+  assert.deepEqual(readPayRequest(base, msat), { callback: base.callback, metadata: "[]" });
+  // A bound above 2^53 for max is still an exact integer.
+  assert.deepEqual(readPayRequest({ ...base, maxSendable: 1e20 }, msat), { callback: base.callback, metadata: "[]" });
+  const invalid = (e: unknown) => e instanceof Error && e.constructor === Error && e.message === "Invalid pay request";
+  for (const [name, over] of [
+    ["fractional min", { minSendable: 1000.5 }],
+    ["fractional max", { maxSendable: 100000000000.5 }],
+    ["unsafe integer min", { minSendable: 2 ** 53 + 2, maxSendable: 2 ** 54 }],
+    ["string min", { minSendable: "1000" }],
+    ["string max", { maxSendable: "100000000000" }],
+    ["NaN min", { minSendable: Number.NaN }],
+    ["infinite max", { maxSendable: Number.POSITIVE_INFINITY }],
+    ["zero min", { minSendable: 0 }],
+    ["max below min", { minSendable: 1000, maxSendable: 999 }],
+    ["amount below min", { minSendable: 6000 }],
+    ["amount above max", { maxSendable: 4000 }],
+    ["wrong tag", { tag: "withdrawRequest" }],
+    ["no callback", { callback: 5 }],
+  ] as const)
+    assert.throws(() => readPayRequest({ ...base, ...over }, msat), invalid, name);
+});
+
 test("the invoice encoder, which can mint lnbc for negative tests, is refused in production", () => {
   const { privateKey } = generateKeyPairSync("ec", { namedCurve: "secp256k1" });
   const fields = {

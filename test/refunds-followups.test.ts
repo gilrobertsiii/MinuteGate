@@ -158,6 +158,34 @@ test("S1: authorizeRefund and authorizeOperator can refuse before anything chang
   await assert.rejects(merchantService(async () => null, plain.store, new Registry([]), 1, { authorizeRefund: "yes" as never }));
 });
 
+test("S1: authorizeRefund gets a frozen copy, and that same copy is what is requested", async (t) => {
+  let seen: Record<string, unknown> | undefined;
+  let mutate: (() => void) | undefined;
+  const { svc, paid } = await setup(t, {
+    authorizeRefund: async ({ input }) => {
+      seen = input as unknown as Record<string, unknown>;
+      // The caller changes its own object while the hook is deciding.
+      mutate?.();
+      return true;
+    },
+  });
+  const { s } = await paid();
+  const callerInput = ask(s.id, 1000);
+  mutate = () => {
+    callerInput.amountMinor = 2000;
+    callerInput.approvedBy = "someone-else";
+  };
+  const r = await svc.refund(callerInput, "s1-copy");
+  assert.ok(seen && Object.isFrozen(seen));
+  assert.notEqual(seen, callerInput);
+  assert.throws(() => {
+    seen!.amountMinor = 1;
+  }, TypeError);
+  // The request used what the hook was shown, not the caller's later edit.
+  assert.equal(r.amountMinor, 1000);
+  assert.equal(r.approvedBy, "ops-1");
+});
+
 test("S2: verifyManualReference checks a manual confirmation's reference; failing a review needs no check", async (t) => {
   const seen: Array<{ reference: string; operator: string; method: string }> = [];
   const { svc, paid } = await setup(t, {

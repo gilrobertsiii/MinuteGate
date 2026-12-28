@@ -222,9 +222,15 @@ export async function merchantService(
     // method that cannot reverse a transfer goes to manual review.
     async refund(input: RefundInput, requestKey: string): Promise<Refund> {
       identifier(requestKey);
-      if (authorizeRefund && (await authorizeRefund({ requestKey, input })) !== true)
+      // One frozen shallow copy goes to the hook and to the request: what the
+      // hook approved is what is requested, even if the caller's object (or
+      // the hook) changes afterwards. A non-object is left for the store's
+      // validation to refuse, as before.
+      const ask: RefundInput =
+        input && typeof input === "object" ? Object.freeze({ ...input }) : input;
+      if (authorizeRefund && (await authorizeRefund({ requestKey, input: ask })) !== true)
         throw new Error("Refund not authorized");
-      let r = await store.requestRefund(tenant, requestKey, input, Date.now());
+      let r = await store.requestRefund(tenant, requestKey, ask, Date.now());
       if (r.state !== "requested") return r;
       if (!registry.refundable(r.method))
         return (await store.moveRefund(tenant, r.id, "manual_review", "merchant", Date.now())).refund;

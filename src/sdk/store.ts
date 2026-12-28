@@ -114,8 +114,8 @@ export type Transaction = <T>(
 
 // Batch sizes for the worker and outbox reads. A non-positive or fractional
 // limit is refused (SQLite reads LIMIT -1 as no limit); a large one is capped.
-export const MAX_BATCH = 1000;
-export function batchLimit(limit: unknown): number {
+const MAX_BATCH = 1000;
+function batchLimit(limit: unknown): number {
   if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1)
     throw new Error("Invalid limit");
   return Math.min(limit, MAX_BATCH);

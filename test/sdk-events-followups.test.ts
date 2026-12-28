@@ -10,6 +10,7 @@ import { Pool } from "pg";
 import { sqliteStore } from "../src/sdk/sqlite.js";
 import { postgresStore } from "../src/sdk/postgres.js";
 import { tenantKey, type Store } from "../src/sdk/store.js";
+import * as stores from "../src/sdk/store.js";
 import { Registry, type ProviderEvent, type Settlement } from "../src/sdk/adapters.js";
 import { merchantService } from "../src/sdk/server.js";
 import { ledgerProvider, readLedger, signLedgerEvent } from "../src/testing.js";
@@ -315,3 +316,11 @@ for (const engine of ["sqlite", "postgres"] as const) {
     },
   );
 }
+
+test("the batch limit helpers stay internal to the store (not exported from minutegate/stores)", () => {
+  const names = Object.keys(stores);
+  assert.ok(!names.includes("batchLimit"), names.join(", "));
+  assert.ok(!names.includes("MAX_BATCH"), names.join(", "));
+  // The store still applies them.
+  assert.ok(names.includes("createStore"));
+});

@@ -335,8 +335,9 @@ export function usdcAdapter(options: UsdcOptions): UsdcAdapter {
     const target = offer(quote);
     if (
       canonical(p.accepted) !== canonical(record.requirements) ||
+      !Object.hasOwn(offerNetworks, target.network) ||
       offerNetworks[target.network] !== network ||
-      payees[target.payeeRef] === undefined ||
+      !Object.hasOwn(payees, target.payeeRef) ||
       lower(payees[target.payeeRef]) !== lower(record.requirements.payTo)
     )
       return fail("requirements");
@@ -399,14 +400,30 @@ export function usdcAdapter(options: UsdcOptions): UsdcAdapter {
     } catch {
       return { kind: "error" };
     }
+    if (t === null) return { kind: "none" };
+    // A read that is not a well-formed transfer is an error, never "not
+    // found": only a clean answer may decline an attempt after validBefore.
     if (
       !t ||
-      !t.success ||
+      typeof t !== "object" ||
+      typeof t.success !== "boolean" ||
+      typeof t.transaction !== "string" ||
       !HEX32.test(t.transaction) ||
+      typeof t.to !== "string" ||
+      !ADDRESS.test(t.to) ||
+      typeof t.value !== "string" ||
+      !UINT.test(t.value) ||
+      !Number.isSafeInteger(t.timestampMs) ||
+      t.timestampMs <= 0
+    )
+      return { kind: "error" };
+    // A well-formed transfer that is not this payment: failed, another
+    // transaction than the facilitator reported, another recipient or amount.
+    if (
+      !t.success ||
       (tx !== undefined && lower(t.transaction) !== lower(tx)) ||
       lower(t.to) !== lower(r.requirements.payTo) ||
-      t.value !== r.requirements.amount ||
-      !Number.isSafeInteger(t.timestampMs)
+      t.value !== r.requirements.amount
     )
       return { kind: "none" };
     return { kind: "paid", result: settled(quote, r, t) };
@@ -422,6 +439,7 @@ export function usdcAdapter(options: UsdcOptions): UsdcAdapter {
         const payTo = Object.hasOwn(payees, target.payeeRef) ? payees[target.payeeRef] : undefined;
         if (
           !payTo ||
+          !Object.hasOwn(offerNetworks, target.network) ||
           offerNetworks[target.network] !== network ||
           target.asset !== "USDC" ||
           target.conversion !== "usd-1-1"

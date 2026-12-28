@@ -1,9 +1,12 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { lookup as dnsLookup } from "node:dns/promises";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { BlockList, isIP } from "node:net";
 import { join } from "node:path";
 import { isProduction } from "../env.js";
 import { identifier, select, type Destination, type Quote } from "./core.js";
 import { type Adapter, type Result } from "./adapters.js";
+import { readPayRequest } from "./lnurl.js";
 import {
   decodeInvoice,
   sha256,
@@ -151,7 +154,97 @@ export interface LightningOptions {
   minInvoiceSec?: number;
   // Lightning Address requests give up after this (default 5 s).
   fetchTimeoutMs?: number;
+  // Egress check for Lightning Address requests (SSRF guard, on by default).
+  // Every address the host name resolves to must be public: loopback,
+  // private, link-local (cloud metadata), CGNAT, multicast, reserved and
+  // documentation ranges are refused before any request. Tests supply a
+  // resolver; the default is node:dns lookup with every address.
+  resolveHost?: (hostname: string) => Promise<readonly string[]>;
+  // Turn the egress check off, for a local LNURL server in a test network
+  // only. Never set in a deployment that can reach real hosts.
+  allowPrivateHosts?: boolean;
 }
+// Ranges a Lightning Address request may never reach. IPv4-mapped and
+// well-known NAT64 IPv6 forms are checked as the IPv4 address they carry;
+// every IPv6 address is canonicalized first, so any spelling of it (leading
+// zeros, uncompressed groups, dotted tail) is matched the same way.
+const blocked = new BlockList();
+for (const [net, bits] of [
+  ["0.0.0.0", 8],
+  ["10.0.0.0", 8],
+  ["100.64.0.0", 10],
+  ["127.0.0.0", 8],
+  ["169.254.0.0", 16],
+  ["172.16.0.0", 12],
+  ["192.0.0.0", 24],
+  ["192.0.2.0", 24],
+  ["192.88.99.0", 24],
+  ["192.168.0.0", 16],
+  ["198.18.0.0", 15],
+  ["198.51.100.0", 24],
+  ["203.0.113.0", 24],
+  ["224.0.0.0", 4],
+  ["240.0.0.0", 4],
+] as const)
+  blocked.addSubnet(net, bits, "ipv4");
+for (const [net, bits] of [
+  // Unspecified, loopback and the deprecated IPv4-compatible block (::a.b.c.d).
+  ["::", 96],
+  // IPv4-translated (::ffff:0:a.b.c.d, RFC 2765), never a real destination.
+  ["::ffff:0:0:0", 96],
+  // Local-use NAT64 (RFC 8215): translates into the operator's own network.
+  ["64:ff9b:1::", 48],
+  ["100::", 64],
+  ["2001::", 23],
+  ["2001:db8::", 32],
+  ["2002::", 16],
+  ["fc00::", 7],
+  ["fe80::", 10],
+  ["fec0::", 10],
+  ["ff00::", 8],
+] as const)
+  blocked.addSubnet(net, bits, "ipv6");
+// The eight 16-bit groups of an IPv6 address in any spelling, with its
+// canonical text, or null. The WHATWG URL parser canonicalizes the address
+// (it refuses zone IDs, so a scoped address is never public).
+function canonicalV6(address: string): { text: string; groups: number[] } | null {
+  let text: string;
+  try {
+    text = new URL("http://[" + address + "]/").hostname.slice(1, -1);
+  } catch {
+    return null;
+  }
+  const parse = (part: string) => (part ? part.split(":").map((g) => parseInt(g, 16)) : []);
+  const [head, tail] = text.split("::");
+  const groups =
+    tail === undefined
+      ? parse(head)
+      : [...parse(head), ...Array(8 - parse(head).length - parse(tail).length).fill(0), ...parse(tail)];
+  return groups.length === 8 && groups.every((g) => g >= 0 && g <= 0xffff) ? { text, groups } : null;
+}
+// The IPv4 address an IPv4-mapped (::ffff:0:0/96) or well-known NAT64
+// (64:ff9b::/96) IPv6 address carries, if any.
+function embeddedV4(groups: number[]): string | null {
+  const zero = (from: number, to: number) => groups.slice(from, to).every((g) => g === 0);
+  const mapped = zero(0, 5) && groups[5] === 0xffff;
+  const nat64 = groups[0] === 0x64 && groups[1] === 0xff9b && zero(2, 6);
+  if (!mapped && !nat64) return null;
+  const [hi, lo] = groups.slice(6);
+  return [hi >> 8, hi & 255, lo >> 8, lo & 255].join(".");
+}
+// True when an address is safe for an outbound Lightning Address request.
+export function isPublicAddress(address: string): boolean {
+  const kind = isIP(address);
+  if (kind === 4) return !blocked.check(address, "ipv4");
+  if (kind !== 6) return false;
+  const v6 = canonicalV6(address);
+  if (!v6) return false;
+  const v4 = embeddedV4(v6.groups);
+  if (v4 !== null) return !blocked.check(v4, "ipv4");
+  return !blocked.check(v6.text, "ipv6");
+}
+const systemResolver = async (hostname: string) =>
+  (await dnsLookup(hostname, { all: true, verbatim: true })).map((a) => a.address);
 export type ProofProblem =
   | "format"
   | "token"
@@ -213,8 +306,13 @@ export function lightningAdapter(options: LightningOptions): LightningAdapter {
     invoiceTtlSec = 600,
     minInvoiceSec = 60,
     fetchTimeoutMs = 5000,
+    resolveHost = systemResolver,
+    allowPrivateHosts = false,
   } = options;
   if (!testNetworks.includes(network)) throw new Error("Live Lightning disabled");
+  // Only a real boolean turns the egress check off: a "false" string or a
+  // stray 1 from a config file must not open the SSRF guard.
+  if (typeof allowPrivateHosts !== "boolean") throw new Error("Invalid allowPrivateHosts");
   if (typeof secret !== "string" || secret.length < 32)
     throw new Error("Secret too short");
   if (node && node.network !== network) throw new Error("Node network mismatch");
@@ -278,14 +376,37 @@ export function lightningAdapter(options: LightningOptions): LightningAdapter {
       signedBy(inv, want.pubkey)
     );
   }
+  // Refuse a host that resolves to any non-public address, before the
+  // request. Redirects are refused outright (redirect: "error"), so no
+  // second host is ever reached. fetch resolves the name again: a host that
+  // re-binds its DNS between the two lookups is a residual risk that a live
+  // adapter must close by pinning the checked address (docs/pre-live-checklist.md).
+  async function egress(url: URL) {
+    if (allowPrivateHosts === true) return;
+    const host = url.hostname.replace(/^\[|\]$/g, "");
+    let addresses: readonly string[];
+    try {
+      addresses = isIP(host) ? [host] : await resolveHost(host);
+    } catch {
+      throw new Error("Lightning Address unavailable");
+    }
+    if (!Array.isArray(addresses) || !addresses.length) throw new Error("Lightning Address unavailable");
+    if (!addresses.every((a) => typeof a === "string" && isPublicAddress(a)))
+      throw new Error("Lightning Address host refused");
+  }
   async function fetchJson(url: URL): Promise<Record<string, unknown>> {
+    await egress(url);
     const res = await fetch(url, {
       redirect: "error",
       credentials: "omit",
       cache: "no-store",
       signal: AbortSignal.timeout(fetchTimeoutMs),
     });
-    if (!res.ok) throw new Error("Lightning Address unavailable");
+    if (!res.ok) {
+      // Release the connection: never leave an unread error body behind.
+      await res.body?.cancel().catch(() => {});
+      throw new Error("Lightning Address unavailable");
+    }
     if (!res.body) throw new Error("Invalid response");
     // Fetch exposes decompressed bytes. Bound them before copying or decoding,
     // regardless of Content-Length, for both metadata and invoice responses.
@@ -321,17 +442,7 @@ export function lightningAdapter(options: LightningOptions): LightningAdapter {
     const pay = await fetchJson(
       new URL(`https://${host}/.well-known/lnurlp/${encodeURIComponent(user)}`),
     );
-    const { tag, callback, minSendable, maxSendable, metadata } = pay;
-    if (
-      tag !== "payRequest" ||
-      typeof callback !== "string" ||
-      typeof metadata !== "string" ||
-      typeof minSendable !== "number" ||
-      typeof maxSendable !== "number" ||
-      msat < BigInt(minSendable) ||
-      msat > BigInt(maxSendable)
-    )
-      throw new Error("Invalid pay request");
+    const { callback, metadata } = readPayRequest(pay, msat);
     const url = new URL(callback);
     if (url.protocol !== "https:" || url.host !== host || url.username || url.password)
       throw new Error("Untrusted callback");
@@ -392,7 +503,9 @@ export function lightningAdapter(options: LightningOptions): LightningAdapter {
         record.amountMsat
     )
       return fail("amount");
-    if (sha256(Buffer.from(preimage, "hex")).toString("hex") !== record.paymentHash)
+    const wantHash = Buffer.from(record.paymentHash, "hex");
+    const gotHash = sha256(Buffer.from(preimage, "hex"));
+    if (wantHash.length !== gotHash.length || !timingSafeEqual(gotHash, wantHash))
       return fail("hash");
     // Re-check the stored invoice itself, not only our record of it.
     let inv: Invoice;
@@ -411,116 +524,133 @@ export function lightningAdapter(options: LightningOptions): LightningAdapter {
       return fail("invoice");
     return { ok: true, record, preimage };
   }
+  // Concurrent starts for one key in this process share one call, so a
+  // Lightning Address host is asked for one invoice, not one per caller (the
+  // loser's invoice would never be shown). Across processes the book still
+  // decides: the first stored invoice wins and the other is never offered.
+  const starting = new Map<string, Promise<Result>>();
+  async function initiate(quote: Quote, startKey: string): Promise<Result> {
+    const running = starting.get(startKey);
+    if (running) return running;
+    const call = start(quote, startKey);
+    starting.set(startKey, call);
+    try {
+      return await call;
+    } finally {
+      starting.delete(startKey);
+    }
+  }
+  async function start(quote: Quote, startKey: string): Promise<Result> {
+    const prior = await book.get(startKey);
+    if (prior === "void") return { status: "declined" };
+    if (prior) return { status: "pending" };
+    const target = offer(quote);
+    const payee = Object.hasOwn(payees, target.payeeRef)
+      ? payees[target.payeeRef]
+      : undefined;
+    if (
+      !payee ||
+      target.network !== network ||
+      target.asset !== "BTC" ||
+      target.conversion !== "invoice-rate"
+    )
+      return { status: "rejected" };
+    const now = Date.now();
+    const holdMs = quote.expiresAtMs;
+    const expirySec = Math.min(invoiceTtlSec, Math.floor((holdMs - now) / 1000));
+    if (expirySec < minInvoiceSec) return { status: "declined" };
+    const fx = await rate();
+    if (
+      !fx ||
+      typeof fx.source !== "string" ||
+      !fx.source ||
+      fx.source.length > 128 ||
+      !Number.isSafeInteger(fx.centsPerBtc) ||
+      fx.centsPerBtc <= 0 ||
+      !Number.isSafeInteger(fx.atMs) ||
+      fx.atMs > now + 5000 ||
+      now - fx.atMs > maxRateAgeMs
+    )
+      return { status: "unavailable" };
+    const msat = amountMsat(quote.amountMinor, fx.centsPerBtc);
+    let bolt11: string;
+    let descriptionHash: string;
+    let pubkey: string;
+    let paymentHash: string | undefined;
+    // A concurrent start for the same key may have stored its invoice
+    // while this one failed (for example at another rate). Its invoice is
+    // the attempt's, so the attempt stays pending and nothing falls back.
+    // Otherwise cancel anything this start left payable at the node.
+    // A lookup that voided the key meanwhile wins: decline.
+    const refuse = async (status: "rejected" | "unavailable") => {
+      const now = await book.get(startKey);
+      if (now && now !== "void") return { status: "pending" as const };
+      if (paymentHash) await node!.cancelInvoice(paymentHash).catch(() => {});
+      return now === "void" ? { status: "declined" as const } : { status };
+    };
+    if (payee.kind === "node") {
+      const preimage = createHmac("sha256", preimageKey).update(startKey).digest();
+      paymentHash = sha256(preimage).toString("hex");
+      descriptionHash = sha256(
+        `minutegate:${quote.billerId}:${quote.quoteId}:${startKey}`,
+      ).toString("hex");
+      pubkey = node!.pubkey;
+      try {
+        ({ bolt11 } = await node!.addInvoice({
+          preimage,
+          amountMsat: msat,
+          expirySec,
+          descriptionHash: Buffer.from(descriptionHash, "hex"),
+        }));
+      } catch {
+        return refuse("unavailable");
+      }
+    } else {
+      pubkey = payee.pubkey;
+      try {
+        ({ bolt11, descriptionHash } = await fromAddress(payee, msat));
+      } catch {
+        return refuse("unavailable");
+      }
+    }
+    let inv: Invoice;
+    try {
+      inv = decodeInvoice(bolt11);
+    } catch {
+      return refuse("rejected");
+    }
+    if (
+      !matches(inv, { msat, pubkey, descriptionHash, holdMs, paymentHash }) ||
+      inv.expiresAtMs <= Date.now() + minInvoiceSec * 1000
+    )
+      return refuse("rejected");
+    const record: InvoiceRecord = {
+      startKey,
+      quoteId: quote.quoteId,
+      payeeRef: target.payeeRef,
+      source: payee.kind,
+      bolt11,
+      paymentHash: inv.paymentHash,
+      amountMsat: msat.toString(),
+      network,
+      destination: pubkey,
+      expiresAtMs: inv.expiresAtMs,
+      rate: { source: fx.source, centsPerBtc: fx.centsPerBtc, atMs: fx.atMs },
+      rounding: "ceil-sat",
+      createdMs: now,
+    };
+    const stored = await book.put(record);
+    if (stored === "void") {
+      // A lookup gave up on this key first: make sure nothing is payable.
+      if (payee.kind === "node") await node!.cancelInvoice(inv.paymentHash);
+      return { status: "declined" };
+    }
+    return { status: "pending" };
+  }
   return {
     method: "lightning",
     actions: {
-      async initiate(quote, startKey) {
-        const prior = await book.get(startKey);
-        if (prior === "void") return { status: "declined" };
-        if (prior) return { status: "pending" };
-        const target = offer(quote);
-        const payee = Object.hasOwn(payees, target.payeeRef)
-          ? payees[target.payeeRef]
-          : undefined;
-        if (
-          !payee ||
-          target.network !== network ||
-          target.asset !== "BTC" ||
-          target.conversion !== "invoice-rate"
-        )
-          return { status: "rejected" };
-        const now = Date.now();
-        const holdMs = quote.expiresAtMs;
-        const expirySec = Math.min(invoiceTtlSec, Math.floor((holdMs - now) / 1000));
-        if (expirySec < minInvoiceSec) return { status: "declined" };
-        const fx = await rate();
-        if (
-          !fx ||
-          typeof fx.source !== "string" ||
-          !fx.source ||
-          fx.source.length > 128 ||
-          !Number.isSafeInteger(fx.centsPerBtc) ||
-          fx.centsPerBtc <= 0 ||
-          !Number.isSafeInteger(fx.atMs) ||
-          fx.atMs > now + 5000 ||
-          now - fx.atMs > maxRateAgeMs
-        )
-          return { status: "unavailable" };
-        const msat = amountMsat(quote.amountMinor, fx.centsPerBtc);
-        let bolt11: string;
-        let descriptionHash: string;
-        let pubkey: string;
-        let paymentHash: string | undefined;
-        // A concurrent start for the same key may have stored its invoice
-        // while this one failed (for example at another rate). Its invoice is
-        // the attempt's, so the attempt stays pending and nothing falls back.
-        // Otherwise cancel anything this start left payable at the node.
-        // A lookup that voided the key meanwhile wins: decline.
-        const refuse = async (status: "rejected" | "unavailable") => {
-          const now = await book.get(startKey);
-          if (now && now !== "void") return { status: "pending" as const };
-          if (paymentHash) await node!.cancelInvoice(paymentHash).catch(() => {});
-          return now === "void" ? { status: "declined" as const } : { status };
-        };
-        if (payee.kind === "node") {
-          const preimage = createHmac("sha256", preimageKey).update(startKey).digest();
-          paymentHash = sha256(preimage).toString("hex");
-          descriptionHash = sha256(
-            `minutegate:${quote.billerId}:${quote.quoteId}:${startKey}`,
-          ).toString("hex");
-          pubkey = node!.pubkey;
-          try {
-            ({ bolt11 } = await node!.addInvoice({
-              preimage,
-              amountMsat: msat,
-              expirySec,
-              descriptionHash: Buffer.from(descriptionHash, "hex"),
-            }));
-          } catch {
-            return refuse("unavailable");
-          }
-        } else {
-          pubkey = payee.pubkey;
-          try {
-            ({ bolt11, descriptionHash } = await fromAddress(payee, msat));
-          } catch {
-            return refuse("unavailable");
-          }
-        }
-        let inv: Invoice;
-        try {
-          inv = decodeInvoice(bolt11);
-        } catch {
-          return refuse("rejected");
-        }
-        if (
-          !matches(inv, { msat, pubkey, descriptionHash, holdMs, paymentHash }) ||
-          inv.expiresAtMs <= Date.now() + minInvoiceSec * 1000
-        )
-          return refuse("rejected");
-        const record: InvoiceRecord = {
-          startKey,
-          quoteId: quote.quoteId,
-          payeeRef: target.payeeRef,
-          source: payee.kind,
-          bolt11,
-          paymentHash: inv.paymentHash,
-          amountMsat: msat.toString(),
-          network,
-          destination: pubkey,
-          expiresAtMs: inv.expiresAtMs,
-          rate: { source: fx.source, centsPerBtc: fx.centsPerBtc, atMs: fx.atMs },
-          rounding: "ceil-sat",
-          createdMs: now,
-        };
-        const stored = await book.put(record);
-        if (stored === "void") {
-          // A lookup gave up on this key first: make sure nothing is payable.
-          if (payee.kind === "node") await node!.cancelInvoice(inv.paymentHash);
-          return { status: "declined" };
-        }
-        return { status: "pending" };
-      },
+      initiate,
       // Invalid proof never resolves the attempt: the invoice may still be
       // paid. Only reconciliation by start key declines it after expiry.
       async verify(quote, proof) {
@@ -566,6 +696,9 @@ export function lightningAdapter(options: LightningOptions): LightningAdapter {
     async challenge(startKey) {
       const r = await book.get(identifier(startKey));
       if (!r || r === "void" || r.expiresAtMs <= Date.now()) return null;
+      // A valid preimage was already seen: the invoice is paid, never shown
+      // again (a Lightning Address invoice cannot be asked about at the host).
+      if ((await book.paidAt(r.startKey)) !== null) return null;
       // MG-8 gate 8c: a withdrawn or paid invoice is never shown again.
       if (r.source === "node" && (await node!.lookupInvoice(r.paymentHash))?.state !== "open")
         return null;

@@ -549,7 +549,7 @@ async function aliasPair(t: import("node:test").TestContext, race = false) {
     base.payer("fan").pay(header, (p) => {
       p.payload.authorization = { ...original.payload.authorization };
     });
-  return { base, usdc, svcA, svcB, start, replay, store };
+  return { base, usdc, svcA, svcB, start, replay, store, book };
 }
 function executedAlsoValid(base: ReturnType<typeof simulatedBase>) {
   return {
@@ -899,4 +899,159 @@ test("a legacy USDC transfer under one payee alias cannot settle another alias o
   assert.equal(await svcB.receipt(second.q.quoteId), null);
   assert.equal((await svcA.receipt(first.q.quoteId))!.transactionId, tx);
   assert.equal(await svcA.compensation(first.q.quoteId), null);
+});
+
+// Follow-ups to PR #23 review notes (Debug).
+test("split books: two adapters with their own books still cannot both take one transfer (Settlement.account)", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "mg-usdc-split-"));
+  const store = await sqliteStore(join(dir, "merchant.sqlite"));
+  t.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true });
+  });
+  const base = simulatedBase(USDC);
+  // Separate workers that do not share an authorization book: only the
+  // store's wallet-scoped transaction key can stop the second receipt.
+  const connect = async (payeeRef: string) => {
+    const usdc = usdcAdapter({
+      network: BASE_SEPOLIA,
+      asset: USDC,
+      secret: SECRET,
+      payees: { [ALIAS_A]: HOST, [ALIAS_B]: HOST },
+      facilitator: executedAlsoValid(base),
+      chain: base.chain,
+      book: memoryUsdcBook(),
+    });
+    const svc = await merchantService(
+      async () => ({
+        billerId: "parking-test",
+        environment: "demo",
+        retryBase: "https://parking.example/checkouts/",
+        destinations: [{ ...usdcOffer, payeeRef }],
+      }),
+      store,
+      new Registry([usdc]),
+      100,
+      { providerTimeoutMs: 2000, reconcileBaseMs: 1, maxReconcileRetries: 3 },
+    );
+    return { usdc, svc };
+  };
+  const A = await connect(ALIAS_A);
+  const B = await connect(ALIAS_B);
+  const start = async (side: typeof A, key: string) => {
+    const q = await side.svc.issue(
+      { resourceId: "split-" + key, currency: "USD", amountMinor: 5500, expiresAtMs: Date.now() + 30 * 60000 },
+      "issue-" + key,
+    );
+    const { attempt } = await side.svc.begin(q.quoteId, "usdc", key);
+    assert.equal((await side.svc.initiate(attempt.id)).state, "pending");
+    return { q, attempt, ch: (await side.usdc.challenge(attempt.startKey))! };
+  };
+  const first = await start(A, "k-split-1");
+  const second = await start(B, "k-split-2");
+  const paid = base.payer("fan").pay(first.ch.header);
+  assert.equal((await A.svc.verify(first.attempt.id, paid)).state, "settled");
+  const stolen = replayProof(base, second.ch.header, decodeHeader(paid) as PaymentPayload);
+  const replayed = await B.svc.verify(second.attempt.id, stolen);
+  // B's own book let it claim and read the transfer; the store refused it.
+  assert.equal(replayed.state, "rejected");
+  assert.equal(await B.svc.receipt(second.q.quoteId), null);
+  assert.notEqual((await B.svc.reconcile(second.attempt.id)).state, "settled");
+  assert.equal(await B.svc.receipt(second.q.quoteId), null);
+  assert.ok(await A.svc.receipt(first.q.quoteId));
+  assert.equal(base.transfers().length, 1);
+  const tenant = tenantKey("parking-test", "demo");
+  assert.equal((await store.settlements(tenant, second.q.quoteId)).length, 0);
+});
+
+test("lookup never credits a transfer whose authorization another checkout owns, even with a claim on file", async (t) => {
+  const { base, svcA, svcB, start, book } = await aliasPair(t);
+  const first = await start(svcA, "k-own-1");
+  const second = await start(svcB, "k-own-2");
+  const paid = base.payer("fan").pay(first.ch.header);
+  assert.equal((await svcA.verify(first.attempt.id, paid)).state, "settled");
+  // A settlement claim on B for A's authorization, written without B owning
+  // the authorization slot (data from before the slot existed).
+  const a = (decodeHeader(paid) as PaymentPayload).payload.authorization;
+  await book.claim(second.attempt.startKey, {
+    id: "claim-legacy",
+    from: a.from.toLowerCase(),
+    nonce: a.nonce.toLowerCase(),
+    validBeforeMs: Number(a.validBefore) * 1000,
+    digest: "00",
+  });
+  // The guard answers before the chain is read: open, not rejected, no receipt.
+  const looked = await svcB.reconcile(second.attempt.id);
+  assert.equal(looked.state, "pending");
+  assert.equal(await svcB.receipt(second.q.quoteId), null);
+  assert.equal(await svcB.compensation(second.q.quoteId), null);
+});
+
+test("a malformed chain read is unavailable, never 'no payment', even after validBefore", async (t) => {
+  let skew = 0;
+  t.mock.method(Date, "now", () => realNow.call(Date) + skew);
+  const base = simulatedBase(USDC);
+  let garble: ((t: Record<string, unknown>) => unknown) | null = null;
+  const chain = {
+    network: BASE_SEPOLIA,
+    async authorization(asset: string, from: string, nonce: string) {
+      const t = await base.chain.authorization(asset, from, nonce);
+      return garble ? (garble({ ...(t ?? {}) }) as never) : t;
+    },
+  };
+  const { svc, started } = await setup(t, { facilitator: base.facilitator, chain });
+  base.facilitator.mode = "lose-response";
+  const lost = await started("k-garbled");
+  const proof = base.payer("fan").pay(lost.ch.header);
+  assert.equal((await svc.verify(lost.attempt.id, proof)).state, "unavailable");
+  const until = Number((decodeHeader(proof) as PaymentPayload).payload.authorization.validBefore) * 1000;
+  skew = until - realNow.call(Date) + 1000;
+  const garbles: Array<[string, (t: Record<string, unknown>) => unknown]> = [
+    ["not an object", () => "ok"],
+    ["no success flag", (t) => ({ ...t, success: "yes" })],
+    ["bad transaction", (t) => ({ ...t, transaction: "0x1234" })],
+    ["bad recipient", (t) => ({ ...t, to: 42 })],
+    ["bad value", (t) => ({ ...t, value: "55.00" })],
+    ["bad timestamp", (t) => ({ ...t, timestampMs: "now" })],
+    ["zero timestamp", (t) => ({ ...t, timestampMs: 0 })],
+    // A failed transfer still needs its timestamp (docs/mg-46-usdc.md).
+    ["failed transfer without a timestamp", (t) => ({ ...t, success: false, timestampMs: undefined })],
+  ];
+  for (const [name, change] of garbles) {
+    garble = change;
+    const out = await svc.reconcile(lost.attempt.id);
+    assert.ok(openStates.includes(out.state), name + ": " + out.state);
+    assert.equal(await svc.receipt(lost.q.quoteId), null, name);
+  }
+  await assert.rejects(svc.begin(lost.q.quoteId, "usdc", "k-garbled-again"), /unresolved/);
+  // A clean read of the same transfer settles it.
+  garble = null;
+  assert.equal((await svc.reconcile(lost.attempt.id)).state, "settled");
+});
+
+test("checkProof looks payees up as own properties: a removed 'constructor' payee is a requirements problem", async (t) => {
+  const book = memoryUsdcBook();
+  const base = simulatedBase(USDC);
+  const offer = { ...usdcOffer, payeeRef: "constructor" };
+  const { svc, usdc } = await setup(t, { payees: { constructor: HOST }, book }, [offer]);
+  const q = await svc.issue(
+    { resourceId: "proto", currency: "USD", amountMinor: 5500, expiresAtMs: Date.now() + 30 * 60000 },
+    "proto",
+  );
+  const { attempt } = await svc.begin(q.quoteId, "usdc", "k-proto");
+  assert.equal((await svc.initiate(attempt.id)).state, "pending");
+  const ch = (await usdc.challenge(attempt.startKey))!;
+  const proof = base.payer("fan").pay(ch.header);
+  // The same worker after the payee was removed from its configuration.
+  const removed = usdcAdapter({
+    network: BASE_SEPOLIA,
+    asset: USDC,
+    secret: SECRET,
+    payees: {},
+    facilitator: base.facilitator,
+    chain: base.chain,
+    book,
+  });
+  assert.deepEqual(await removed.checkProof(q, proof), { ok: false, problem: "requirements" });
+  assert.deepEqual(await removed.actions.initiate!(q, "k-proto-2"), { status: "rejected" });
 });

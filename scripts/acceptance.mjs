@@ -164,6 +164,12 @@ async function run(engine) {
     assert.ok(receipt, "one receipt");
     return receipt;
   };
+  // Row counts reported in a scenario's result are read back, never typed in.
+  const receiptsOf = async (s, ...quoteIds) => {
+    let n = 0;
+    for (const id of quoteIds) if (await s.receipt(id)) n++;
+    return n;
+  };
   const onceDelivered = (quoteId, receipt) => {
     assert.equal(effectsOf(quoteId), 1, "one effect");
     assert.ok(effects.get(quoteId).has(receipt.id), "effect for the receipt");
@@ -207,7 +213,7 @@ async function run(engine) {
       assert.equal(await other.get(q.quoteId), null);
       assert.equal(await other.receipt(q.quoteId), null);
       return {
-        counts: { collections: charges(q.quoteId), receipts: 1, deliveries: effectsOf(q.quoteId) },
+        counts: { collections: charges(q.quoteId), receipts: await receiptsOf(svc, q.quoteId), deliveries: effectsOf(q.quoteId) },
         notes: ["Authorized grant, hold and pass count are merchant-side (FanParking): not run"],
       };
     });
@@ -233,7 +239,7 @@ async function run(engine) {
       await consume(svc);
       onceDelivered(q1.quoteId, receipt);
       return {
-        counts: { collections: charges(q1.quoteId), receipts: 1, quotes: new Set([q1.quoteId, q2.quoteId]).size, attempts, deliveries: effectsOf(q1.quoteId) },
+        counts: { collections: charges(q1.quoteId), receipts: await receiptsOf(svc, q1.quoteId), quotes: new Set([q1.quoteId, q2.quoteId]).size, attempts, deliveries: effectsOf(q1.quoteId) },
         notes: ["Same receipt returned after restart", "Hold creation and confirmation codes are merchant-side: not run"],
       };
     });
@@ -261,7 +267,7 @@ async function run(engine) {
       const collections = charges(q.quoteId) + charges(e.quoteId);
       assert.equal(collections, 0);
       return {
-        counts: { collections, receipts: ((await svc.receipt(q.quoteId)) ? 1 : 0) + ((await svc.receipt(e.quoteId)) ? 1 : 0) },
+        counts: { collections, receipts: await receiptsOf(svc, q.quoteId, e.quoteId) },
         notes: [
           "Changed amount conflicts; unknown method refused; wrong account, environment and short amount yield no receipt; expired quote refuses a start",
           "Wrong customer and expired grant are merchant-side (FanParking): not run",
@@ -296,7 +302,7 @@ async function run(engine) {
       step("one effect");
       onceDelivered(q.quoteId, receipt);
       return {
-        counts: { collections: charges(q.quoteId), receipts: 1, deliveriesSeen: seen.get(receipt.id), deliveries: effectsOf(q.quoteId) },
+        counts: { collections: charges(q.quoteId), receipts: await receiptsOf(svc, q.quoteId), deliveriesSeen: seen.get(receipt.id), deliveries: effectsOf(q.quoteId) },
         notes: [
           "Lost response, then restart: the same receipt after reconciliation",
           "Delivery replayed after a crash before acknowledgement: seen twice, one effect",
@@ -305,7 +311,7 @@ async function run(engine) {
       };
     });
 
-    await scenario("T05", "Two offered methods settle", "sim", async (step) => {
+    await scenario("T05", "Two offered methods settle", "sim+alt", async (step) => {
       step("pending attempt");
       const q = await issue(svc, terms("pend-t05"), "pend-t05");
       const a = (await svc.begin(q.quoteId, "sim", "t05")).attempt;
@@ -329,11 +335,49 @@ async function run(engine) {
       assert.deepEqual(comp?.reasons, ["duplicate_settlement"]);
       const extra = settlements.find((s) => s.state === "conflict");
       assert.deepEqual(comp.settlements, [extra.id]);
+
+      // Across methods: begin refuses a second method while the first attempt
+      // is open, so the first attempt is declined first. The sim attempt was
+      // never started, so reconciliation voids its key and declines it; alt
+      // then takes the payment; then a signed sim event reports a payment for
+      // the declined sim attempt (provider evidence that arrives after our
+      // lookup found nothing).
+      step("cross-method: sim attempt declined");
+      const x = await issue(svc, terms("pend-t05x"), "pend-t05x");
+      const xs = (await svc.begin(x.quoteId, "sim", "t05x-sim")).attempt;
+      assert.equal((await svc.reconcile(xs.id)).state, "declined");
+      step("cross-method: alt settles");
+      const xa = (await svc.begin(x.quoteId, "alt", "t05x-alt")).attempt;
+      assert.equal((await svc.initiate(xa.id)).state, "pending");
+      const altPaid = await send(svc, "alt", event(xa, x));
+      assert.equal(altPaid.state, "settled");
+      assert.equal(altPaid.receipt.id, xa.id);
+      step("cross-method: late signed sim payment");
+      const simPaid = await send(svc, "sim", event(xs, x));
+      assert.equal(simPaid.receipt.id, xa.id, "the alt receipt stays the winner");
+      step("cross-method: two settlements on two methods, one receipt, one case");
+      const xSettlements = await svc.settlements(x.quoteId);
+      assert.deepEqual(xSettlements.map((s) => s.method).sort(), ["alt", "sim"]);
+      const xWon = xSettlements.find((s) => s.state === "won");
+      const xExtra = xSettlements.find((s) => s.state === "conflict");
+      assert.equal(xWon?.method, "alt");
+      assert.equal(xExtra?.method, "sim");
+      assert.equal((await svc.receipt(x.quoteId)).id, xa.id);
+      const xComp = await svc.compensation(x.quoteId);
+      assert.deepEqual(xComp?.reasons, ["duplicate_settlement"]);
+      assert.deepEqual(xComp.settlements, [xExtra.id]);
       return {
-        counts: { receipts: 1, settlements: settlements.length, cases: comp ? 1 : 0, caseSettlements: comp.settlements.length },
+        counts: {
+          receipts: await receiptsOf(svc, q.quoteId, x.quoteId),
+          settlements: settlements.length + xSettlements.length,
+          crossMethodSettlements: xSettlements.length,
+          cases: (comp ? 1 : 0) + (xComp ? 1 : 0),
+          caseSettlements: comp.settlements.length + xComp.settlements.length,
+        },
         notes: [
-          "Second payment for the same attempt (a different provider transaction) arrives as a signed event through ingest: one winning receipt, two settlements, one duplicate_settlement case",
-          "Open item, not a pass claim: the SDK has no path for a second method's payment while the first attempt is open (begin refuses another method), so a cross-method double payment is not exercised",
+          "Same method: a second payment for the same attempt (a different provider transaction) arrives as a signed event through ingest: one winning receipt, two settlements, one duplicate_settlement case",
+          "Across methods: a sim attempt declined by reconciliation, then alt settles, then a signed sim event reports a payment for the declined attempt: the alt receipt stays the winner, the sim settlement is the case's extra one",
+          "Not exercised: two methods paid while both attempts are open, which begin prevents by design (one open attempt per quote)",
         ],
       };
     });
@@ -482,7 +526,13 @@ async function run(engine) {
       const r = await paused.refund({ settlementId: s.id, amountMinor: 500, reason: "cancellation", approvedBy: "ops-1" }, "t10-r1");
       assert.equal(r.state, "manual_review");
       return {
-        counts: { newQuotes: 0, receipts: 1, deliveries: effectsOf(q.quoteId), refunds: (await paused.refunds(q.quoteId)).length },
+        counts: {
+          // Read back: the refused quote's resource has no quote at all.
+          newQuotes: (await svc.trace({ resourceId: "t10-new" })) ? 1 : 0,
+          receipts: await receiptsOf(paused, q.quoteId),
+          deliveries: effectsOf(q.quoteId),
+          refunds: (await paused.refunds(q.quoteId)).length,
+        },
         notes: ["While paused: new quotes and attempts refused; events, delivery and refunds continue"],
       };
     });

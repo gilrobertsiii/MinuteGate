@@ -60,6 +60,11 @@ export interface SessionRecord {
   importedMs: number;
 }
 type Entry<T> = T | "void";
+// The adapter's own record of imported sessions. memorySessionBook serves one
+// process and fileSessionBook shares records between processes for tests and
+// drills. Before live use, implement this interface on the merchant's
+// database (docs/pre-live-checklist.md): put, void and owner must be
+// first-writer-wins, exactly as the file book's exclusive creates are.
 export interface SessionBook {
   get(startKey: string): Promise<Entry<SessionRecord> | null>;
   put(record: SessionRecord): Promise<Entry<SessionRecord>>;
@@ -368,7 +373,11 @@ export function stripeSandboxReader(key: string, account: string, request: typeo
         redirect: "error",
         signal: AbortSignal.timeout(10000),
       });
-      if (!res.ok || !res.body) throw new Error("Session not read");
+      if (!res.ok || !res.body) {
+        // Release the connection: an error body is never left unread.
+        await res.body?.cancel().catch(() => {});
+        throw new Error("Session not read");
+      }
       // Bound the decompressed bytes before decoding, whatever Content-Length
       // says. A session with its expanded payment intent and charge is a few KB.
       const bytes = Buffer.alloc(MAX_SESSION_BYTES);

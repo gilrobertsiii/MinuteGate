@@ -51,7 +51,11 @@ export function compressedKey(key: KeyObject) {
 }
 // Encode and sign an invoice. The recovery flag is fixed at 0, so readers
 // must check against the payee field or a known key, as MinuteGate does.
+// It can encode any network, mainnet (lnbc) included, so tests can prove the
+// adapter refuses such invoices; like every simulator here it is refused in
+// production, and nothing it makes is payable.
 export function encodeInvoice(f: InvoiceFields, privateKey: KeyObject) {
+  if (isProduction()) throw new Error("Test providers disabled in production");
   const hrp = "ln" + networkPrefix[f.network] + hrpAmount(f.amountMsat);
   const body = [
     ...intWords(f.timestampSec, 7),

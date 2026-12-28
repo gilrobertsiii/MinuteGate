@@ -35,8 +35,13 @@ export interface ProviderEvent {
   account: string;
   environment: Environment;
   startKey: string;
+  // Any other kind is rejected by ingest.
   kind: "status" | "reversed";
   result: Result;
+  // When the provider says the event happened. Informational only: the SDK
+  // does not order or expire events by it, because a provider's clock is not
+  // evidence. Ordering comes from state (a resolved attempt never regresses)
+  // and payment time from result.settledAtMs, checked against the hold.
   occurredAtMs: number;
 }
 // MG-51: a provider that can return money. Keyed by the refund ID, so a

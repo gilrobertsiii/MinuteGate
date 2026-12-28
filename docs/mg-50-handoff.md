@@ -33,13 +33,17 @@ The builder:
 Without `MG_TEST_POSTGRES`, the PostgreSQL runs are recorded as not run. A
 tree with uncommitted changes is flagged in `evidence/summary.json`.
 
-`--out` must name a directory inside `handoff/`. The builder writes a
-`.minutegate-kit` marker into every kit it makes, and refuses to replace an
-existing directory that has no marker.
+`--out` must name a directory inside `handoff/`, checked after symlinks are
+resolved, so a link inside `handoff/` that points elsewhere is refused. The
+builder writes a `.minutegate-kit` marker into every kit it makes, and refuses
+to replace an existing directory that has no marker. It runs npm through the
+npm that launched it (`npm run handoff:kit`) or, when started directly with
+`node scripts/handoff-kit.mjs`, the `npm` on `PATH`.
 
 A failing run does not stop the builder. The run's output is redacted (IDs,
 start keys, transaction IDs and the database URL removed) and kept in
-`evidence/`, with a redacted tail of its error output. A run fails when it
+`evidence/`, with a redacted tail of its error output (hosts and ports are
+redacted too). A run fails when it
 exits non-zero (the drill's summary has no fail count) or, for acceptance,
 when its summary shows a failed scenario, an unexplained collection or
 settlement, or a duplicate delivery. `summary.json` is still written, with
@@ -102,7 +106,7 @@ each row's notes.
 | T02 Duplicate POST and parallel retries | Pass: one quote, one attempt, exactly one collection and one delivered effect; the same receipt after restart | Hold and confirmation codes |
 | T03 Wrong amount, method, destination or expiry | Pass: no receipt, no collection | Wrong customer, expired grant |
 | T04 Crash around provider response and booking commit | Pass: lost response and restart recover the same receipt, with exactly one collection; the delivery is seen again after a crash before acknowledgement (two deliveries seen) and has one effect. The recovery drill adds crashes before and after the provider call. | The booking commit itself |
-| T05 Two methods settle (run as two payments with method `sim`) | Pass: a second signed status event for the same attempt, with another transaction ID, goes through `ingest`: one receipt, two settlements, one `duplicate_settlement` case covering the extra one | Open item: the SDK has no path for a second method's payment while the first attempt is open (`begin` refuses another method), so a cross-method double payment is not exercised |
+| T05 Two methods settle (methods `sim` and `alt`) | Pass, two parts. Same method: a second signed status event for the same attempt, with another transaction ID, goes through `ingest`: one receipt, two settlements, one `duplicate_settlement` case covering the extra one. Across methods: a `sim` attempt declined by reconciliation, then `alt` settles, then a signed `sim` event reports a payment for the declined attempt: the `alt` receipt stays the winner and the `sim` settlement is the case's extra one | Two methods paid while both attempts are open: `begin` refuses a second method while one attempt is open, by design, so that case cannot arise through the SDK |
 | T06 Delayed and out-of-order events | Pass: reconciliation before the webhook adds nothing; a replay is a no-op; a stale event never regresses state; reconciliation after settlement does not re-settle (one settlement, no case) | |
 | T07 Lost stall, late payment, hold boundary | Pass (1-second holds): paid in time but seen late keeps the receipt; paid late opens a case and no receipt; lost inventory opens a case | Stall release |
 | T08 Method parity | Not run: card, Apple Pay, fallback, Lightning and Base USDC each need their own sandbox or test-network run | Everything |
@@ -120,8 +124,12 @@ and only its own. The summary line reports `collections`, `unexplained`,
 Each row in `evidence/acceptance-<store>.jsonl` records the method,
 environment, provider mode, observed counts and outcome. A failed row records
 only the label of the step that failed and the error class, never the error
-text, which can quote IDs. `evidence/summary.json` records the commit,
-version, archive integrity, Node version and reviewer.
+text, which can quote IDs. Every count in a row is read back from the store
+or the ledger after the step, never written in as a constant.
+`evidence/summary.json` records the commit, version, archive integrity, Node
+version and reviewer. Without `--reviewer`, the reviewer is recorded as
+`unreviewed`: a kit built that way is evidence of a run, not a reviewed
+handoff.
 
 ## Readiness: every method is blocked
 

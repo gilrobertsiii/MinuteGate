@@ -18,6 +18,41 @@ FanParking approves every refund and owns disputes.
   lets an operator close a manual review with evidence.
 - **`refunds(quoteId)` and `getRefund(id)`.**
 
+## Who approves (S1, S2)
+
+`approvedBy` and the operator are labels the host passes in. The SDK cannot
+authenticate them, so the host must: under D3, FanParking approves every
+refund, and its application must check the signed-in user before calling.
+Three optional service options let the host refuse inside the call as well.
+Each must return `true` to allow; anything else refuses before any state
+changes. By default all three are absent and behaviour is as before.
+
+- **`authorizeRefund({requestKey, input})`:** called on every `refund` call,
+  new or resumed. A refusal throws "Refund not authorized".
+- **`authorizeOperator({refund, outcome, operator})`:** called before
+  `resolveManualRefund`. A refusal throws "Operator not authorized".
+- **`verifyManualReference({refund, reference, operator})`:** called before a
+  manual review is confirmed, so the host can check the reference (the
+  payment hash of returned sats, or the USDC transfer hash) against its node
+  or the chain. A refusal throws "Manual reference not verified". Failing a
+  review needs no check. Without this hook the reference is recorded as
+  given: live Lightning and USDC refunds need one
+  (docs/pre-live-checklist.md).
+
+## Lightning refund rate (S3)
+
+Under D3 a Lightning refund pays the USD value in sats at the refund day's
+rate. Pass that rate as `rate: {source, centsPerBtc, atMs}` with the refund.
+The SDK checks it (a source of 1 to 128 characters, a positive whole number of
+cents per bitcoin, no more than 24 hours old and not from the future), refuses
+it for any other method, and records it on the refund with the amount it
+gives under the MG-43 rounding: `rate.amountMsat`, rounded up to the whole
+satoshi (`rounding: "ceil-sat"`). It is stored in the refund's own record
+(`mg_refunds.body`), so no migration is needed, and `trace` shows it. A resume
+may leave the rate out; one that names a different rate is a conflict. The
+rate stays optional, so existing calls keep working: the host must pass it
+for Lightning refunds.
+
 Reasons: `cancellation`, `partial_cancellation`, `duplicate_settlement`,
 `late_payment`, `inventory_lost` and `goodwill`. Duplicate and late refunds
 must target the extra or late settlement, never the winner. A refund is traced
@@ -61,8 +96,9 @@ step 6 stays unused.
   submitted and reconciled by refund ID.
 - **Lightning (MG-43):** a payment cannot be reversed, so the refund goes to
   manual review. Under D3, the operator pays the USD value in sats at the
-  refund day's rate (the MG-43 `amountMsat` helper rounds up to the whole
-  satoshi). The operator then confirms with the payment's reference.
+  refund day's rate, recorded on the refund as above (the MG-43 `amountMsat`
+  helper rounds up to the whole satoshi). The operator then confirms with the
+  payment's reference.
 - **USDC on Base (MG-46):** final once included, so the refund goes to manual
   review. The operator returns the funds and confirms with the transfer hash.
 - **Stripe card (MG-42):** read-only in this phase, so the refund goes to

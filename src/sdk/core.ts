@@ -154,6 +154,10 @@ function terms(obj: Record<string, unknown>): Terms {
     expiresAtMs > 8640000000000000
   )
     throw new TypeError("Invalid terms");
+  // Key order is load-bearing: stored quotes are this JSON, and
+  // trace({ resourceId }) in ops.ts searches it for
+  // '"resourceId":<id>,"amountMinor":' (pinned by a test in
+  // test/ops-followups.test.ts). Keep resourceId first, amountMinor next.
   return {
     resourceId: identifier(resourceId),
     amountMinor,

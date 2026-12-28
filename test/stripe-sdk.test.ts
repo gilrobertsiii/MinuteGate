@@ -524,3 +524,25 @@ test("the sandbox reader is read-only, test-keyed, pinned to the account and nev
   }
   void t;
 });
+
+// PR #25 follow-up: a non-OK answer's body is cancelled, so the connection is
+// released instead of left holding an unread error page.
+test("the sandbox reader cancels the body of a non-OK response", async () => {
+  for (const status of [401, 404, 500, 503]) {
+    let cancelled = 0;
+    const reader = stripeSandboxReader("sk_test_abc", ACCOUNT, (async () =>
+      new Response(
+        new ReadableStream({
+          pull(c) {
+            c.enqueue(new TextEncoder().encode('{"error":{"message":"raw upstream text"}}'));
+          },
+          cancel() {
+            cancelled++;
+          },
+        }, { highWaterMark: 0 }),
+        { status },
+      )) as typeof fetch);
+    await assert.rejects(reader.read("cs_test_1"), /not read/);
+    assert.equal(cancelled, 1, String(status));
+  }
+});

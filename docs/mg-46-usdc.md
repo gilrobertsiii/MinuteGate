@@ -72,7 +72,15 @@ question YAR-909 left open:
   guard keeps every new attempt blocked.
 - **Chain-read / RPC error:** unavailable, even after `validBefore`. A thrown
   read is not "not found"; declining would lift the open-attempt guard while
-  the original transfer might still confirm.
+  the original transfer might still confirm. A read that returns something
+  that is not a well-formed transfer (no boolean `success`, a transaction
+  that is not a 32-byte hash, a recipient that is not an address, a value
+  that is not a whole number of units, or no positive timestamp) is treated
+  the same way: unavailable, never "not found".
+- **A live chain reader must always set `timestampMs`**, for failed
+  transfers too. A well-formed failed transfer (`success: false`) that has
+  no `timestampMs` is treated as a read error: the attempt stays open and
+  goes to review, never "none", so it is never declined.
 - **Confirmed not found after `validBefore`:** declined. The authorization can
   no longer execute, so a new attempt is safe.
 - **One authorization, one checkout:** `(network, asset, sender, nonce)` is

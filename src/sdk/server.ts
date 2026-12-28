@@ -332,6 +332,9 @@ export async function merchantService(
       );
       if (!event || event.environment !== environment)
         throw new Error("Event rejected");
+      // Only the two kinds the SDK knows; anything else is never applied.
+      if (event.kind !== "status" && event.kind !== "reversed")
+        throw new Error("Event rejected");
       const attempt = await store.attemptByStartKey(tenant, event.startKey);
       if (!attempt || attempt.method !== method)
         throw new Error("Event rejected");

@@ -110,7 +110,12 @@ export function ledgerProvider(options: LedgerOptions): Adapter {
         if (prior?.kind === "charge") return settled(prior);
         const mode = behaviour(quote);
         if (mode === "pending") {
-          if (!prior)
+          // Read again: a lookup may have voided the key since the first
+          // read. Then no pending marker is written at all.
+          const current = find(startKey);
+          if (current?.kind === "void") return { status: "declined" };
+          if (current?.kind === "charge") return settled(current);
+          if (!current) {
             appendFileSync(
               file,
               JSON.stringify({
@@ -125,6 +130,10 @@ export function ledgerProvider(options: LedgerOptions): Adapter {
                 settledAtMs: 0,
               } satisfies LedgerEntry) + "\n",
             );
+            // Another process may void the key between the read and the
+            // write: the void wins (find prefers final entries), so decline.
+            if (find(startKey)?.kind === "void") return { status: "declined" };
+          }
           return { status: "pending" };
         }
         const d = select(quote, method);

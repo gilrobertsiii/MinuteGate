@@ -112,6 +112,14 @@ export type Transaction = <T>(
   fn: (query: Query) => Promise<T>,
 ) => Promise<T>;
 
+// Batch sizes for the worker and outbox reads. A non-positive or fractional
+// limit is refused (SQLite reads LIMIT -1 as no limit); a large one is capped.
+export const MAX_BATCH = 1000;
+export function batchLimit(limit: unknown): number {
+  if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1)
+    throw new Error("Invalid limit");
+  return Math.min(limit, MAX_BATCH);
+}
 export function tenantKey(biller: string, environment: Quote["environment"]) {
   return JSON.stringify([identifier(biller), environment]);
 }
@@ -417,8 +425,10 @@ export function createStore(tx: Transaction): Store {
             identifier(startKey),
           ]);
         let [row] = await find();
-        // Attempts claimed before migration step 4 have no key row yet.
-        if (!row && (await backfillAttempts(query, tenant))) [row] = await find();
+        // Attempts claimed before migration step 4 have no key row yet. Each
+        // batch marks every row it reads, so keep going until the key is
+        // found or nothing is left to backfill.
+        while (!row && (await backfillAttempts(query, tenant)) > 0) [row] = await find();
         return row ? loadAttempt(query, tenant, String(row.attempt_id)) : null;
       });
     },
@@ -474,7 +484,8 @@ export function createStore(tx: Transaction): Store {
         return outcomeOf(query, tenant, attempt, attempt.state);
       });
     },
-    due(tenant, nowMs, limit) {
+    async due(tenant, nowMs, limit) {
+      limit = batchLimit(limit);
       return tx(tenant, async (query) => {
         await backfillAttempts(query, tenant);
         return (
@@ -519,7 +530,8 @@ export function createStore(tx: Transaction): Store {
         });
       });
     },
-    deliveries(tenant, limit) {
+    async deliveries(tenant, limit) {
+      limit = batchLimit(limit);
       return tx(tenant, async (query) => {
         await backfillNotifications(query, tenant, limit);
         return (
@@ -530,7 +542,9 @@ export function createStore(tx: Transaction): Store {
         ).map(readNotification);
       });
     },
-    acknowledge(tenant, id, outcome, nowMs) {
+    async acknowledge(tenant, id, outcome, nowMs) {
+      // Only the two outcomes the outbox knows are ever stored.
+      if (outcome !== "delivered" && outcome !== "lost") throw new Error("Invalid outcome");
       return tx(tenant, async (query) => {
         const [row] = await query(
           "SELECT body, state FROM mg_notifications WHERE tenant=? AND id=?",
@@ -601,11 +615,24 @@ async function backfillAttempts(query: Query, tenant: string) {
     [tenant],
   );
   for (const row of missingKeys) {
-    const startKey = JSON.parse(String(row.body)).startKey;
-    if (typeof startKey !== "string") continue;
+    let startKey: unknown;
+    try {
+      startKey = JSON.parse(String(row.body)).startKey;
+    } catch {
+      startKey = undefined;
+    }
+    // A malformed row gets a marker key that no lookup can ask for (start
+    // keys are identifiers, which never begin with "!"), so it is not picked
+    // up again and cannot starve the good rows behind it.
+    let key: string;
+    try {
+      key = identifier(startKey);
+    } catch {
+      key = "!malformed:" + String(row.id);
+    }
     await query(
       "INSERT INTO mg_attempt_keys (tenant,start_key,attempt_id) VALUES (?,?,?) ON CONFLICT DO NOTHING",
-      [tenant, startKey, String(row.id)],
+      [tenant, key, String(row.id)],
     );
     added++;
   }

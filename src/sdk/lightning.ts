@@ -164,7 +164,9 @@ export interface LightningOptions {
   allowPrivateHosts?: boolean;
 }
 // Ranges a Lightning Address request may never reach. IPv4-mapped and
-// NAT64 IPv6 forms are checked as the IPv4 address they carry.
+// well-known NAT64 IPv6 forms are checked as the IPv4 address they carry;
+// every IPv6 address is canonicalized first, so any spelling of it (leading
+// zeros, uncompressed groups, dotted tail) is matched the same way.
 const blocked = new BlockList();
 for (const [net, bits] of [
   ["0.0.0.0", 8],
@@ -185,8 +187,12 @@ for (const [net, bits] of [
 ] as const)
   blocked.addSubnet(net, bits, "ipv4");
 for (const [net, bits] of [
-  ["::", 128],
-  ["::1", 128],
+  // Unspecified, loopback and the deprecated IPv4-compatible block (::a.b.c.d).
+  ["::", 96],
+  // IPv4-translated (::ffff:0:a.b.c.d, RFC 2765), never a real destination.
+  ["::ffff:0:0:0", 96],
+  // Local-use NAT64 (RFC 8215): translates into the operator's own network.
+  ["64:ff9b:1::", 48],
   ["100::", 64],
   ["2001::", 23],
   ["2001:db8::", 32],
@@ -197,14 +203,32 @@ for (const [net, bits] of [
   ["ff00::", 8],
 ] as const)
   blocked.addSubnet(net, bits, "ipv6");
-// The IPv4 address an IPv6 address embeds (mapped, compatible or NAT64), if any.
-function embeddedV4(address: string): string | null {
-  const m = /^(?:::(?:ffff:)?|64:ff9b::)(\d+\.\d+\.\d+\.\d+)$/i.exec(address);
-  if (m) return m[1];
-  const hex = /^(?:::(?:ffff:)?|64:ff9b::)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(address);
-  if (!hex) return null;
-  const hi = parseInt(hex[1], 16);
-  const lo = parseInt(hex[2], 16);
+// The eight 16-bit groups of an IPv6 address in any spelling, with its
+// canonical text, or null. The WHATWG URL parser canonicalizes the address
+// (it refuses zone IDs, so a scoped address is never public).
+function canonicalV6(address: string): { text: string; groups: number[] } | null {
+  let text: string;
+  try {
+    text = new URL("http://[" + address + "]/").hostname.slice(1, -1);
+  } catch {
+    return null;
+  }
+  const parse = (part: string) => (part ? part.split(":").map((g) => parseInt(g, 16)) : []);
+  const [head, tail] = text.split("::");
+  const groups =
+    tail === undefined
+      ? parse(head)
+      : [...parse(head), ...Array(8 - parse(head).length - parse(tail).length).fill(0), ...parse(tail)];
+  return groups.length === 8 && groups.every((g) => g >= 0 && g <= 0xffff) ? { text, groups } : null;
+}
+// The IPv4 address an IPv4-mapped (::ffff:0:0/96) or well-known NAT64
+// (64:ff9b::/96) IPv6 address carries, if any.
+function embeddedV4(groups: number[]): string | null {
+  const zero = (from: number, to: number) => groups.slice(from, to).every((g) => g === 0);
+  const mapped = zero(0, 5) && groups[5] === 0xffff;
+  const nat64 = groups[0] === 0x64 && groups[1] === 0xff9b && zero(2, 6);
+  if (!mapped && !nat64) return null;
+  const [hi, lo] = groups.slice(6);
   return [hi >> 8, hi & 255, lo >> 8, lo & 255].join(".");
 }
 // True when an address is safe for an outbound Lightning Address request.
@@ -212,9 +236,11 @@ export function isPublicAddress(address: string): boolean {
   const kind = isIP(address);
   if (kind === 4) return !blocked.check(address, "ipv4");
   if (kind !== 6) return false;
-  const v4 = embeddedV4(address);
-  if (v4 !== null) return isIP(v4) === 4 && !blocked.check(v4, "ipv4");
-  return !blocked.check(address, "ipv6");
+  const v6 = canonicalV6(address);
+  if (!v6) return false;
+  const v4 = embeddedV4(v6.groups);
+  if (v4 !== null) return !blocked.check(v4, "ipv4");
+  return !blocked.check(v6.text, "ipv6");
 }
 const systemResolver = async (hostname: string) =>
   (await dnsLookup(hostname, { all: true, verbatim: true })).map((a) => a.address);

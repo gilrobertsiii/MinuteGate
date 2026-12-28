@@ -987,9 +987,25 @@ test("Lightning Address egress: private, loopback, link-local and metadata addre
 
 test("isPublicAddress keeps public IPv4 and IPv6, including mapped public IPv4", async () => {
   const { isPublicAddress } = await import("../src/sdk/lightning.js");
-  for (const a of ["93.184.215.14", "8.8.8.8", "2606:4700:4700::1111", "::ffff:8.8.8.8", "2001:4860:4860::8888"])
+  for (const a of [
+    "93.184.215.14", "8.8.8.8", "2606:4700:4700::1111", "::ffff:8.8.8.8", "2001:4860:4860::8888",
+    // The same public addresses in other spellings, and NAT64 of a public IPv4.
+    "2606:4700:4700:0:0:0:0:1111", "2606:4700:4700:0000::1111", "0:0:0:0:0:ffff:808:808",
+    "64:ff9b::808:808", "64:ff9b::8.8.8.8", "0064:ff9b:0:0:0:0:0808:0808",
+  ])
     assert.equal(isPublicAddress(a), true, a);
-  for (const a of ["127.0.0.1", "::ffff:10.0.0.1", "2001:db8::1", "ff02::1", "", "1.2.3"])
+  for (const a of [
+    "127.0.0.1", "::ffff:10.0.0.1", "2001:db8::1", "ff02::1", "", "1.2.3",
+    // Uncompressed or zero-padded spellings of NAT64, compatible and
+    // translated forms that carry a private IPv4.
+    "64:ff9b:0:0:0:0:a9fe:a9fe", "0064:ff9b::7f00:1", "0:0:0:0:0:0:7f00:1", "::ffff:0:7f00:1",
+    "0:0:0:0:0:ffff:7f00:1", "0:0:0:0:0:FFFF:0a00:0001",
+    // Local-use NAT64, IPv4-compatible and IPv4-translated blocks, whatever they carry.
+    "64:ff9b:1::7f00:1", "64:ff9b:1::808:808", "::8.8.8.8", "::808:808", "::ffff:0:808:808",
+    "0:0:0:0:0:0:0:0", "0:0:0:0:0:0:0:1",
+    // A scoped address is never public.
+    "fe80::1%eth0",
+  ])
     assert.equal(isPublicAddress(a), false, a);
 });
 

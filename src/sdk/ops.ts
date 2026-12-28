@@ -45,8 +45,14 @@ const blank = (): MethodMetrics => ({
 const older = (a: number | null, age: number) => (a === null ? age : Math.max(a, age));
 const body = (row: Record<string, unknown>) => JSON.parse(String(row.body));
 export async function metrics(query: Query, tenant: string, nowMs: number): Promise<Metrics> {
-  const methods: Record<string, MethodMetrics> = {};
-  const m = (method: string) => (methods[method] ??= blank());
+  // A Map, so a method named like an Object.prototype member ("constructor",
+  // "toString") gets its own counters and never touches a shared object.
+  const byMethod = new Map<string, MethodMetrics>();
+  const m = (method: string) => {
+    let x = byMethod.get(method);
+    if (!x) byMethod.set(method, (x = blank()));
+    return x;
+  };
   const perQuote = new Map<string, { method: string; n: number }>();
   for (const row of await query("SELECT state, body FROM mg_attempts WHERE tenant=?", [tenant])) {
     const a = body(row);
@@ -94,7 +100,8 @@ export async function metrics(query: Query, tenant: string, nowMs: number): Prom
     x.oldestRefundMs = older(x.oldestRefundMs, nowMs - r.createdMs);
     if (row.state === "manual_review") x.manualReviewRefunds++;
   }
-  return { environment: JSON.parse(tenant)[1], atMs: nowMs, methods };
+  // Object.fromEntries defines own data properties: no prototype setter runs.
+  return { environment: JSON.parse(tenant)[1], atMs: nowMs, methods: Object.fromEntries(byMethod) };
 }
 const mark = (value: string) => "fp#" + createHash("sha256").update(value).digest("hex").slice(0, 8);
 // One checkout's path from quote to attempts, receipt, delivery and refunds.
@@ -106,11 +113,17 @@ export async function trace(query: Query, tenant: string, by: { quoteId?: string
       identifier(by.quoteId),
     ]);
   else if (by.resourceId) {
+    // Every quote is stored as readQuote's JSON, where resourceId is always
+    // followed by amountMinor. A LIKE on that text finds candidates in the
+    // whole table (not only the latest 1,000); each is then parsed and
+    // compared exactly, the most recent first. No index or migration needed.
     const resourceId = identifier(by.resourceId);
+    const needle = '"resourceId":' + JSON.stringify(resourceId) + ',"amountMinor":';
+    const pattern = "%" + needle.replace(/#/g, "##").replace(/%/g, "#%").replace(/_/g, "#_") + "%";
     quoteRow = (
       await query(
-        "SELECT id, body FROM mg_quotes WHERE tenant=? ORDER BY expires_ms DESC LIMIT 1000",
-        [tenant],
+        "SELECT id, body FROM mg_quotes WHERE tenant=? AND body LIKE ? ESCAPE '#' ORDER BY expires_ms DESC LIMIT 1000",
+        [tenant, pattern],
       )
     ).find((r) => body(r).resourceId === resourceId);
   }

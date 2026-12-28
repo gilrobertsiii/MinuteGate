@@ -11,8 +11,8 @@ value is a count or an age in milliseconds:
 
 | Field | Meaning |
 | --- | --- |
-| `openAttempts`, `oldestOpenMs` | Attempts started, pending or unavailable, and the age of the oldest |
-| `reviewAttempts` | Attempts that ran out of reconcile retries |
+| `openAttempts`, `oldestOpenMs` | Open attempts (started, pending, unavailable or review: every state that blocks a new attempt), and the age of the oldest |
+| `reviewAttempts` | Attempts that ran out of reconcile retries (also counted in `openAttempts`) |
 | `quotesWithRetries` | Quotes with more than one attempt |
 | `duplicateSettlements`, `lateSettlements`, `reversedSettlements` | Settlement mismatches |
 | `reusedTransactions` | A provider transaction offered for another quote or attempt |
@@ -36,8 +36,11 @@ attempt start keys, refund references (fingerprints only) or customer data.
 Tests check this. Transaction IDs are kept, because operators need them to
 match the provider's records.
 
-A resource lookup scans the merchant's 1,000 most recent quotes. Use the quote
-ID when you have it.
+A resource lookup searches all of the merchant's quotes and returns the one
+with the latest hold expiry for that resource ID. It is a text match on the
+stored quote (no index), so it reads the whole quote table of the merchant:
+fine for an operator, not for a request path. Use the quote ID when you have
+it.
 
 ## Alerts (proposed)
 
@@ -55,7 +58,11 @@ ID when you have it.
 ## Rollback: stop new payments, keep recovery
 
 Turn on `paused` in the service options, which is a function read on every
-call. While it is on:
+call. It lives in the process that created the service: the SDK stores
+nothing for it. Every instance and worker must be given the same switch (read
+it from shared configuration, such as a database flag or environment
+variable that all of them see), and it must be supplied again when a process
+restarts, or that process takes new payments again. While it is on:
 
 - **Stopped:** `issue`, `begin` and `initiate` refuse with "New payments
   paused".
@@ -88,3 +95,10 @@ there is zero unexplained variance. The MG-44 recovery drill
    (FanParking approves).
 5. Turn `paused` off once the provider is healthy and the metrics are clear.
    Record the incident on the MG ticket.
+
+## Test-only helpers
+
+`svc.dispatch(quoteId, method, op, reference)` runs one adapter capability
+against a stored quote, outside the attempt guards. It exists for tests and
+drills, is never part of an incident step, and refuses to run when
+`NODE_ENV` names production.

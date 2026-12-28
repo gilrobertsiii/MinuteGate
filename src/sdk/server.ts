@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { isProduction } from "../env.js";
 import {
   destination,
   identifier,
@@ -269,12 +270,16 @@ export async function merchantService(
         })
       ).refund;
     },
+    // Test and drill helper: runs one adapter capability against a stored
+    // quote, outside the attempt guards. Refused in production, whatever
+    // registry a later release allows there.
     async dispatch(
       quoteId: string,
       method: string,
       op: import("./adapters.js").Capability,
       reference: string,
     ) {
+      if (isProduction()) throw new Error("dispatch is a test helper");
       const stored = await lookup(quoteId);
       if (!stored) throw new Error("Unknown quote");
       return registry.run(op, stored, method, reference);

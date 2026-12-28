@@ -11,6 +11,7 @@ import { type Store } from "../src/sdk/store.js";
 import { Registry } from "../src/sdk/adapters.js";
 import { merchantService } from "../src/sdk/server.js";
 import { ledgerProvider } from "../src/testing.js";
+import { readQuote } from "../src/sdk/core.js";
 
 // Follow-ups to the PR #27 review notes (Debug, Security), on both stores.
 const postgres = process.env.MG_TEST_POSTGRES;
@@ -116,3 +117,30 @@ for (const engine of ["sqlite", "postgres"] as const) {
     },
   );
 }
+
+test("stored quote JSON puts resourceId right before amountMinor, whatever order the input had", () => {
+  // trace({ resourceId }) finds quotes with a LIKE on '"resourceId":<id>,"amountMinor":'
+  // in the stored body (src/sdk/ops.ts). That text is readQuote's key order:
+  // if it changes, the trace finds nothing.
+  const input = {
+    offers: [{ conversion: "identity", asset: "USD", network: "loopback", payeeRef: "acct_sim", method: "sim" }],
+    retryUrl: "https://example.org/checkout/q1",
+    expiresAtMs: 2000000000000,
+    currency: "USD",
+    amountMinor: 100,
+    resourceId: "res_order",
+    billerId: "first",
+    environment: "demo",
+    quoteId: "mgq_order",
+    version: "0.2",
+  };
+  const quote = readQuote(input);
+  assert.deepEqual(Object.keys(quote), [
+    "version", "quoteId", "billerId", "environment",
+    "resourceId", "amountMinor", "currency", "expiresAtMs",
+    "retryUrl", "offers",
+  ]);
+  assert.ok(JSON.stringify(quote).includes('"resourceId":"res_order","amountMinor":100'));
+  // Stored and read back, the order holds.
+  assert.ok(JSON.stringify(readQuote(JSON.parse(JSON.stringify(quote)))).includes('"resourceId":"res_order","amountMinor":'));
+});

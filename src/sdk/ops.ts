@@ -114,7 +114,9 @@ export async function trace(query: Query, tenant: string, by: { quoteId?: string
     ]);
   else if (by.resourceId) {
     // Every quote is stored as readQuote's JSON, where resourceId is always
-    // followed by amountMinor. A LIKE on that text finds candidates in the
+    // followed by amountMinor. This depends on the key order terms() in
+    // core.ts builds (JSON.stringify keeps insertion order); a test in
+    // test/ops-followups.test.ts pins it, so a reorder fails there first. A LIKE on that text finds candidates in the
     // whole table (not only the latest 1,000); each is then parsed and
     // compared exactly, the most recent first. No index or migration needed.
     const resourceId = identifier(by.resourceId);

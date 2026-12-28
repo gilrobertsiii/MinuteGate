@@ -37,6 +37,36 @@ test("failed-run evidence redacts hosts and ports as well as URLs and IDs", asyn
   assert.match(out, /kept: T05 \[1\] 12:34:56 node v24\.1\.0 better-sqlite3@12\.11\.1/);
 });
 
+test("redaction covers unbracketed IPv6, single-label hosts, DNS errors, any-case schemes and credential URLs", async () => {
+  const { redact } = await lib();
+  const cases: Array<[string, string, string[]]> = [
+    ["connect ECONNREFUSED ::1:5433", "connect ECONNREFUSED [redacted-host]", ["::1", "5433"]],
+    ["connect ECONNREFUSED fe80::1%eth0:5432 (zone)", "connect ECONNREFUSED [redacted-host] (zone)", ["fe80", "eth0", "5432"]],
+    ["connect ECONNREFUSED 2001:db8:0:0:0:0:0:1", "connect ECONNREFUSED [redacted-host]", ["2001", "db8"]],
+    ["connect ECONNREFUSED db:5432", "connect ECONNREFUSED [redacted-host]", ["db:", "5432"]],
+    ["getaddrinfo ENOTFOUND db-primary", "getaddrinfo ENOTFOUND [redacted-host]", ["db-primary"]],
+    ["getaddrinfo EAI_AGAIN pg.internal, retrying", "getaddrinfo EAI_AGAIN [redacted-host], retrying", ["pg.internal"]],
+    ["at POSTGRES://app@pg-1/app", "at [redacted-url]", ["app@", "pg-1"]],
+    ["fetch https://user:hunter2@api.example/v1 failed", "fetch [redacted-url] failed", ["hunter2", "api.example"]],
+    ["redis://:token@cache failed", "[redacted-url] failed", ["token", "cache"]],
+  ];
+  for (const [input, want, leaks] of cases) {
+    const out = redact(input, "");
+    assert.equal(out, want, input);
+    for (const leak of leaks) assert.ok(!out.includes(leak), leak + " in " + out);
+  }
+  // The host named in MG_TEST_POSTGRES, wherever it appears on its own.
+  const url = "postgres://postgres@pgprimary:5433/postgres";
+  assert.equal(
+    redact("pool to pgprimary failed; PGPRIMARY:5433 down; pgprimary.", url),
+    "pool to [redacted-host] failed; [redacted-host] down; [redacted-host].",
+  );
+  assert.equal(redact("pgprimary-2 and pgprimary.example.org stay", url), "pgprimary-2 and pgprimary.example.org stay");
+  // Ordinary error text is kept: times, versions, ratios, short counts, words.
+  const kept = "T05 failed at 12:34:56.789 (2026-12-28T12:00:00Z): expected 3, got: 2; retry:1 of 3; node v22.24.0; a: b";
+  assert.equal(redact(kept, ""), kept);
+});
+
 test("--out containment resolves symlinks before checking it is inside handoff/", async (t) => {
   const { containedOut } = await lib();
   const dir = mkdtempSync(join(tmpdir(), "mg-kit-out-"));

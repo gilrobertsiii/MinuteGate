@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
+import { Worker } from "node:worker_threads";
 import Database from "better-sqlite3";
 import { Pool } from "pg";
 import { sqliteStore } from "../src/sdk/sqlite.js";
@@ -58,6 +59,25 @@ for (const engine of ["sqlite", "postgres"] as const) {
         return st.all(...params) as Record<string, unknown>[];
       };
       const tenant = tenantKey("first", "demo");
+      // Start key lookups in a worker thread, terminated at the deadline.
+      const lookupWithin = (keys: string[], ms: number) =>
+        new Promise<Array<string | null>>((ok, no) => {
+          const worker = new Worker(new URL("./backfill-worker.js", import.meta.url), {
+            workerData: { engine, path, postgres, schema, tenant, keys },
+          });
+          const timer = setTimeout(() => {
+            void worker.terminate();
+            no(new Error("attemptByStartKey did not return within " + ms + "ms"));
+          }, ms);
+          worker.once("message", (out: Array<string | null>) => {
+            clearTimeout(timer);
+            ok(out);
+          });
+          worker.once("error", (e) => {
+            clearTimeout(timer);
+            no(e);
+          });
+        });
       const registry = new Registry(
         ["sim", "alt"].map((method) =>
           ledgerProvider({ method, file: ledger, eventSecret: SECRET, behaviour: () => "pending" }),
@@ -216,21 +236,26 @@ for (const engine of ["sqlite", "postgres"] as const) {
       });
 
       await t.test("legacy key backfill skips 500+ malformed rows so good rows still migrate", async () => {
-        const q = await svc.issue(
-          { resourceId: "fu-legacy", currency: "USD", amountMinor: 5500, expiresAtMs: Date.now() + 600000 },
-          "fu-legacy",
-        );
-        // Malformed attempt rows with no key row, inserted first and with IDs
-        // that sort first, so a fixed batch would pick only them.
+        const good = (await fresh()).attempt;
+        // The good row is taken out and put back after the malformed ones, so
+        // it comes last whichever way a batch reads: by rowid (inserted last),
+        // by attempt ID ("mga_-bad-" sorts before any "mga_<uuid>") or by the
+        // (quote, state) index (same quote; "declined" sorts before
+        // "started"). A single fixed batch would pick only malformed rows.
+        const [saved] = await rows("SELECT body, state, updated_ms FROM mg_attempts WHERE tenant=? AND id=?", [tenant, good.id]);
+        await rows("DELETE FROM mg_attempt_keys WHERE tenant=? AND attempt_id=?", [tenant, good.id]);
+        await rows("DELETE FROM mg_schedules WHERE tenant=? AND attempt_id=?", [tenant, good.id]);
+        await rows("DELETE FROM mg_attempts WHERE tenant=? AND id=?", [tenant, good.id]);
         for (let i = 0; i < 520; i++)
           await rows(
             "INSERT INTO mg_attempts (tenant,id,quote_id,state,body,updated_ms) VALUES (?,?,?,?,?,?)",
-            [tenant, "mga_-bad-" + String(i).padStart(4, "0"), q.quoteId, "declined",
+            [tenant, "mga_-bad-" + String(i).padStart(4, "0"), good.quoteId, "declined",
               i % 2 ? "not json" : JSON.stringify({ startKey: i % 3 ? 5 : "!bad key" }), 1],
           );
-        const good = (await fresh()).attempt;
-        await rows("DELETE FROM mg_attempt_keys WHERE tenant=? AND attempt_id=?", [tenant, good.id]);
-        await rows("DELETE FROM mg_schedules WHERE tenant=? AND attempt_id=?", [tenant, good.id]);
+        await rows(
+          "INSERT INTO mg_attempts (tenant,id,quote_id,state,body,updated_ms) VALUES (?,?,?,?,?,?)",
+          [tenant, good.id, good.quoteId, String(saved.state), String(saved.body), Number(saved.updated_ms)],
+        );
         const found = await store.attemptByStartKey(tenant, good.startKey);
         assert.equal(found?.id, good.id);
         // Its signed events are accepted, and it is due again.
@@ -239,6 +264,31 @@ for (const engine of ["sqlite", "postgres"] as const) {
         const markers = await rows("SELECT COUNT(*) AS n FROM mg_attempt_keys WHERE tenant=? AND start_key LIKE ?", [tenant, "!malformed:%"]);
         assert.equal(Number(markers[0].n), 520);
         await assert.rejects(store.attemptByStartKey(tenant, "!malformed:mga_-bad-0001"), /Invalid identifier/);
+      });
+
+      await t.test("two legacy rows sharing one start key: lookups end, and the lowest attempt ID gets the key", async () => {
+        const { q } = await fresh();
+        // Inserted highest ID first, so neither insertion order nor rowid
+        // order picks the winner: the backfill reads in attempt ID order.
+        for (const id of ["mga_-dup-b", "mga_-dup-a"])
+          await rows(
+            "INSERT INTO mg_attempts (tenant,id,quote_id,state,body,updated_ms) VALUES (?,?,?,?,?,?)",
+            [tenant, id, q.quoteId, "declined", JSON.stringify({ id, quoteId: q.quoteId, startKey: "mgk_shared_dup" }), 1],
+          );
+        // Run in a worker with a deadline: a backfill that never ends would
+        // starve this thread's timers on SQLite (its driver is synchronous)
+        // and hold the transaction's locks on PostgreSQL.
+        const found = await lookupWithin(["mgk_other_dup", "mgk_shared_dup", "mgk_other_dup"], 10000);
+        assert.deepEqual(found, [null, "mga_-dup-a", null]);
+        const keys = await rows(
+          "SELECT start_key, attempt_id FROM mg_attempt_keys WHERE tenant=? AND attempt_id IN (?,?) ORDER BY attempt_id",
+          [tenant, "mga_-dup-a", "mga_-dup-b"],
+        );
+        assert.deepEqual(
+          keys.map((k) => [k.start_key, k.attempt_id]),
+          [["mgk_shared_dup", "mga_-dup-a"], ["!duplicate:mga_-dup-b", "mga_-dup-b"]],
+        );
+        await assert.rejects(store.attemptByStartKey(tenant, "!duplicate:mga_-dup-b"), /Invalid identifier/);
       });
 
       await t.test("test provider: a lookup that voids the key during a pending start leaves no pending marker", async () => {

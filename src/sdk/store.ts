@@ -426,9 +426,16 @@ export function createStore(tx: Transaction): Store {
           ]);
         let [row] = await find();
         // Attempts claimed before migration step 4 have no key row yet. Each
-        // batch marks every row it reads, so keep going until the key is
-        // found or nothing is left to backfill.
-        while (!row && (await backfillAttempts(query, tenant)) > 0) [row] = await find();
+        // batch writes a key or marker row for every row it reads, so the
+        // count only reaches 0 once nothing is left. The round cap is a
+        // backstop: past it the lookup gives up for now (null), and what it
+        // migrated is committed, so the next lookup carries on from there.
+        for (
+          let round = 0;
+          !row && round < BACKFILL_ROUNDS && (await backfillAttempts(query, tenant)) > 0;
+          round++
+        )
+          [row] = await find();
         return row ? loadAttempt(query, tenant, String(row.attempt_id)) : null;
       });
     },
@@ -603,17 +610,29 @@ const dueList = openStates
   .filter((s) => s !== "review")
   .map((s) => "'" + s + "'")
   .join(",");
+// Most backfill batches one start key lookup runs before giving up (500
+// rows each).
+const BACKFILL_ROUNDS = 1000;
 // Upgrade from MG-41/MG-44 data: attempts claimed before migration step 4
 // get their start key row, and open ones a reconcile schedule due now.
-// Returns how many rows it added; a bounded batch per call.
+// Returns how many rows it actually inserted; a bounded batch per call.
 async function backfillAttempts(query: Query, tenant: string) {
   let added = 0;
+  // In attempt ID order, so when two legacy rows share one start key the
+  // lowest attempt ID always gets it.
   const missingKeys = await query(
     `SELECT a.id, a.body FROM mg_attempts a LEFT JOIN mg_attempt_keys k
     ON k.tenant=a.tenant AND k.attempt_id=a.id
-    WHERE a.tenant=? AND k.attempt_id IS NULL LIMIT 500`,
+    WHERE a.tenant=? AND k.attempt_id IS NULL ORDER BY a.id LIMIT 500`,
     [tenant],
   );
+  const insertKey = async (key: string, id: string) =>
+    (
+      await query(
+        "INSERT INTO mg_attempt_keys (tenant,start_key,attempt_id) VALUES (?,?,?) ON CONFLICT DO NOTHING RETURNING attempt_id",
+        [tenant, key, id],
+      )
+    ).length === 1;
   for (const row of missingKeys) {
     let startKey: unknown;
     try {
@@ -630,11 +649,12 @@ async function backfillAttempts(query: Query, tenant: string) {
     } catch {
       key = "!malformed:" + String(row.id);
     }
-    await query(
-      "INSERT INTO mg_attempt_keys (tenant,start_key,attempt_id) VALUES (?,?,?) ON CONFLICT DO NOTHING",
-      [tenant, key, String(row.id)],
-    );
-    added++;
+    const id = String(row.id);
+    // The key is taken (by another attempt, legacy or not: the key table's
+    // primary key is the start key): this row gets a duplicate marker instead,
+    // so the "missing" read above never returns it again. The marker is
+    // unique per attempt ID, which is unique per tenant.
+    if ((await insertKey(key, id)) || (await insertKey("!duplicate:" + id, id))) added++;
   }
   const unscheduled = await query(
     `SELECT a.id FROM mg_attempts a LEFT JOIN mg_schedules s
@@ -643,11 +663,11 @@ async function backfillAttempts(query: Query, tenant: string) {
     [tenant],
   );
   for (const row of unscheduled) {
-    await query(
-      "INSERT INTO mg_schedules (tenant,attempt_id,next_ms,retries) VALUES (?,?,?,?) ON CONFLICT DO NOTHING",
+    const inserted = await query(
+      "INSERT INTO mg_schedules (tenant,attempt_id,next_ms,retries) VALUES (?,?,?,?) ON CONFLICT DO NOTHING RETURNING attempt_id",
       [tenant, String(row.id), 0, 0],
     );
-    added++;
+    if (inserted.length === 1) added++;
   }
   return added;
 }

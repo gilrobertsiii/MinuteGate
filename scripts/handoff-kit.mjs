@@ -29,8 +29,9 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { containedOut, npmCommand, redact as redactText } from "./kit-lib.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 process.chdir(root);
@@ -50,8 +51,12 @@ const reviewer = opt("--reviewer", "unreviewed");
 // repository, and only a directory this builder made (it holds the marker).
 const MARKER = ".minutegate-kit";
 const base = resolve(root, "handoff");
-const out = resolve(opt("--out", join("handoff", "minutegate-" + pkg.version)));
-if (!out.startsWith(base + sep)) stop("Refusing --out outside handoff/: " + out);
+mkdirSync(base, { recursive: true });
+// Symlinks are resolved first: a link inside handoff/ that points elsewhere
+// is outside handoff/.
+const asked = resolve(opt("--out", join("handoff", "minutegate-" + pkg.version)));
+const out = containedOut(base, asked);
+if (!out) stop("Refusing --out outside handoff/: " + asked);
 if (existsSync(out)) {
   if (!existsSync(join(out, MARKER)))
     stop("Refusing to replace " + relative(root, out) + ": it has no " + MARKER + " marker, so this builder did not make it");
@@ -64,18 +69,13 @@ for (const d of ["archive", "contracts", "docs", "examples", "evidence"]) mkdirS
 const git = (...a) => execFileSync("git", a, { encoding: "utf8" }).trim();
 const commit = git("rev-parse", "HEAD");
 const dirty = git("status", "--porcelain").length > 0;
-const npm = (a, cwd) =>
-  execFileSync(process.execPath, [process.env.npm_execpath, ...a], { cwd, encoding: "utf8" });
+const npmCli = npmCommand();
+const npm = (a, cwd) => execFileSync(npmCli.command, [...npmCli.prefix, ...a], { cwd, encoding: "utf8" });
 const version = (name) => JSON.parse(readFileSync(join("node_modules", name, "package.json"), "utf8")).version;
 
-// Evidence never carries IDs, start keys, transaction IDs or the database URL.
-const redact = (text) => {
-  let t = String(text ?? "");
-  if (process.env.MG_TEST_POSTGRES) t = t.split(process.env.MG_TEST_POSTGRES).join("[redacted-url]");
-  return t
-    .replace(/postgres(?:ql)?:\/\/[^\s"']+/g, "[redacted-url]")
-    .replace(/(?:mg[a-z]?_|evt_tx_|evt_|sim_)[0-9A-Za-z_-]*/g, "[redacted]");
-};
+// Evidence never carries IDs, start keys, transaction IDs, the database URL
+// or a host and port (scripts/kit-lib.mjs).
+const redact = (text) => redactText(text);
 const lastJson = (text) => {
   try {
     return JSON.parse(text.trim().split("\n").pop());
@@ -129,7 +129,7 @@ try {
     ["install", "--no-audit", "--no-fund", archive, "better-sqlite3@" + version("better-sqlite3"), "pg@" + version("pg")],
     app,
   );
-  const tree = spawnSync(process.execPath, [process.env.npm_execpath, "ls", "--json", "--all"], { cwd: app, encoding: "utf8" });
+  const tree = spawnSync(npmCli.command, [...npmCli.prefix, "ls", "--json", "--all"], { cwd: app, encoding: "utf8" });
   writeFileSync(join(out, "evidence", "consumer-npm-ls.json"), local(tree.stdout));
 
   // The rewritten examples must resolve, and type-check, against the

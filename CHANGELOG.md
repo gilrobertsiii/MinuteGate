@@ -40,7 +40,9 @@ step is added. Still simulated providers and test networks only.
   `reversed`; `acknowledge` accepts only `delivered` or `lost`;
   `deliveries` and `reconcileDue` refuse a non-positive or fractional limit
   and cap it at 1,000 (SQLite read `LIMIT -1` as no limit). The legacy start
-  key backfill marks malformed rows so they cannot starve good ones.
+  key backfill marks malformed and duplicate-key rows so they cannot starve
+  good ones or loop, counts only rows it really inserted, and stops after
+  1,000 batches per lookup (it carries on at the next lookup).
 - Operations: `metrics` counts per method in a Map (a method named
   `constructor` gets its own counters); `trace({resourceId})` searches every
   quote, not the latest 1,000; `dispatch` refuses to run in production.
@@ -60,6 +62,10 @@ step is added. Still simulated providers and test networks only.
 - Calls that passed invalid values JavaScript types allowed (an unknown
   acknowledge outcome, an unknown event kind, `deliveries(-1)`) now throw
   instead of storing or reading unchecked values.
+- The egress check refuses IPv4-compatible (`::/96`), IPv4-translated
+  (`::ffff:0:0:0/96`) and local-use NAT64 (`64:ff9b:1::/48`) addresses in
+  any spelling, so `::8.8.8.8` is now refused. `allowPrivateHosts` must be
+  a boolean; any other value is refused when the adapter is built.
 
 ### Database migrations
 

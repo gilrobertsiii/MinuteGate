@@ -255,6 +255,7 @@ for (const f of [
   "docs/mg-42-stripe.md",
   "docs/mg-43-lightning.md",
   "docs/mg-46-usdc.md",
+  "docs/pre-live-checklist.md",
 ])
   copyFileSync(f, join(out, "docs", basename(f)));
 

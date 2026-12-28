@@ -35,6 +35,9 @@ const freshRate = (centsPerBtc = 654321000): (() => Promise<Rate>) => async () =
   centsPerBtc,
   atMs: Date.now(),
 });
+// Test hosts (*.example) never resolve: answer with a public address so the
+// default-on egress check passes. fetch itself is mocked in these tests.
+const publicDns = async () => ["93.184.215.14"];
 const destination = {
   method: "lightning",
   payeeRef: "host-7-ln",
@@ -59,6 +62,7 @@ async function setup(
     payees: { "host-7-ln": { kind: "node" } },
     rate: freshRate(),
     node,
+    resolveHost: publicDns,
     ...overrides,
   });
   const svc = await merchantService(
@@ -807,4 +811,351 @@ test("both invoice books remember when a preimage was first seen", async (t) => 
   }
   // A second process sees the same answer.
   assert.equal(await fileInvoiceBook(join(dir, "book")).paidAt("mgk_p"), 1000);
+});
+
+// Follow-ups to PR #22 review notes (QA N1, N2; Production Review; Security info).
+function addressHost(
+  t: import("node:test").TestContext,
+  serve: { pay?: Record<string, unknown>; status?: number } = {},
+) {
+  const host = simulatedLightningNode();
+  const metadata = JSON.stringify([["text/plain", "Parking at host 7"]]);
+  const calls = { metadata: 0, callback: 0, cancelled: 0 };
+  t.mock.method(globalThis, "fetch", async (input: URL) => {
+    const url = new URL(input);
+    if (url.pathname === "/.well-known/lnurlp/host7") {
+      calls.metadata++;
+      if (serve.status)
+        return new Response(
+          new ReadableStream({
+            pull(c) {
+              c.enqueue(new TextEncoder().encode("upstream error "));
+            },
+            cancel() {
+              calls.cancelled++;
+            },
+          }, { highWaterMark: 0 }),
+          { status: serve.status },
+        );
+      return Response.json({
+        tag: "payRequest",
+        callback: "https://pay.host.example/cb/host7",
+        minSendable: 1000,
+        maxSendable: 100000000000,
+        metadata,
+        ...serve.pay,
+      });
+    }
+    if (url.pathname === "/cb/host7") {
+      calls.callback++;
+      // Let a concurrent start reach the host too, if it is not single-flight.
+      await new Promise((ok) => setTimeout(ok, 10));
+      return Response.json({
+        pr: host.hostInvoice({
+          amountMsat: BigInt(url.searchParams.get("amount")!),
+          expirySec: 600,
+          descriptionHash: createHash("sha256").update(metadata).digest(),
+        }),
+      });
+    }
+    return new Response("not found", { status: 404 });
+  });
+  const payees = {
+    "host-7-ln": { kind: "address" as const, address: "host7@pay.host.example", pubkey: host.pubkey },
+  };
+  return { host, calls, payees };
+}
+
+test("Lightning Address: a paid invoice is never shown again, even before the attempt records it", async (t) => {
+  const { host, payees } = addressHost(t);
+  const { ln, quote } = await setup(t, { node: undefined, payees });
+  const q = await quote();
+  assert.deepEqual(await ln.actions.initiate!(q, "mgk_paid_once"), { status: "pending" });
+  const ch = (await ln.challenge("mgk_paid_once"))!;
+  const proof = ch.token + ":" + host.pay(ch.invoice);
+  // The adapter saw the preimage; the store has not recorded anything.
+  assert.equal((await ln.actions.verify!(q, proof)).status, "settled");
+  assert.equal(await ln.challenge("mgk_paid_once"), null);
+  // The proof itself still checks, for support.
+  assert.equal((await ln.checkProof(q, proof)).ok, true);
+});
+
+test("Lightning Address: concurrent starts for one key ask the host for one invoice", async (t) => {
+  const { calls, payees } = addressHost(t);
+  const { ln, quote } = await setup(t, { node: undefined, payees });
+  const q = await quote();
+  const both = await Promise.all([
+    ln.actions.initiate!(q, "mgk_single"),
+    ln.actions.initiate!(q, "mgk_single"),
+    ln.actions.initiate!(q, "mgk_single"),
+  ]);
+  assert.deepEqual(both, [{ status: "pending" }, { status: "pending" }, { status: "pending" }]);
+  assert.equal(calls.callback, 1);
+  assert.equal(calls.metadata, 1);
+  // Later starts find the stored invoice and ask nothing.
+  assert.deepEqual(await ln.actions.initiate!(q, "mgk_single"), { status: "pending" });
+  assert.equal(calls.callback, 1);
+});
+
+test("Lightning Address egress: private, loopback, link-local and metadata addresses are refused before any request", async (t) => {
+  const { calls, payees } = addressHost(t);
+  const refused = [
+    "127.0.0.1",
+    "10.1.2.3",
+    "172.16.0.1",
+    "192.168.1.1",
+    "169.254.169.254",
+    "100.64.0.1",
+    "0.0.0.0",
+    "224.0.0.1",
+    "198.18.0.1",
+    "::1",
+    "::",
+    "fe80::1",
+    "fc00::1",
+    "fd00:ec2::254",
+    "::ffff:127.0.0.1",
+    "::ffff:7f00:1",
+    "::ffff:a9fe:a9fe",
+    "64:ff9b::a9fe:a9fe",
+    "not-an-address",
+  ];
+  for (const address of refused) {
+    const { ln, quote } = await setup(t, { node: undefined, payees, resolveHost: async () => [address] });
+    const q = await quote();
+    assert.deepEqual(await ln.actions.initiate!(q, "mgk_egress"), { status: "unavailable" }, address);
+  }
+  // One bad address among good ones is enough to refuse; so are no answers
+  // and a failed lookup.
+  for (const [name, resolveHost] of [
+    ["mixed", async () => ["93.184.215.14", "10.0.0.7"]],
+    ["empty", async () => []],
+    ["throws", async () => {
+      throw new Error("ENOTFOUND");
+    }],
+  ] as const) {
+    const { ln, quote } = await setup(t, { node: undefined, payees, resolveHost });
+    assert.deepEqual(await ln.actions.initiate!(await quote(), "mgk_egress"), { status: "unavailable" }, name);
+  }
+  assert.equal(calls.metadata + calls.callback, 0);
+
+  // IP-literal hosts, including the decimal form URL parsing turns into
+  // 127.0.0.1, are checked without a lookup.
+  for (const address of ["host7@127.0.0.1", "host7@2130706433", "host7@169.254.169.254"]) {
+    let lookups = 0;
+    const { ln, quote } = await setup(t, {
+      node: undefined,
+      payees: { "host-7-ln": { ...payees["host-7-ln"], address } },
+      resolveHost: async () => {
+        lookups++;
+        return ["93.184.215.14"];
+      },
+    });
+    assert.deepEqual(await ln.actions.initiate!(await quote(), "mgk_literal"), { status: "unavailable" }, address);
+    assert.equal(lookups, 0, address);
+  }
+  // The system resolver is the default: localhost resolves to loopback.
+  const local = await setup(t, {
+    node: undefined,
+    payees: { "host-7-ln": { ...payees["host-7-ln"], address: "host7@localhost" } },
+    resolveHost: undefined,
+  });
+  assert.deepEqual(await local.ln.actions.initiate!(await local.quote(), "mgk_local"), { status: "unavailable" });
+  assert.equal(calls.metadata + calls.callback, 0);
+
+  // The callback is checked again: a host that re-binds to a private
+  // address between the two requests is refused at the second.
+  let n = 0;
+  const rebind = await setup(t, {
+    node: undefined,
+    payees,
+    resolveHost: async () => (++n === 1 ? ["93.184.215.14"] : ["127.0.0.1"]),
+  });
+  assert.deepEqual(await rebind.ln.actions.initiate!(await rebind.quote(), "mgk_rebind"), { status: "unavailable" });
+  assert.equal(calls.metadata, 1);
+  assert.equal(calls.callback, 0);
+
+  // A local LNURL server in a test network can opt out explicitly.
+  const open = await setup(t, {
+    node: undefined,
+    payees,
+    resolveHost: async () => ["127.0.0.1"],
+    allowPrivateHosts: true,
+  });
+  assert.deepEqual(await open.ln.actions.initiate!(await open.quote(), "mgk_open"), { status: "pending" });
+});
+
+test("isPublicAddress keeps public IPv4 and IPv6, including mapped public IPv4", async () => {
+  const { isPublicAddress } = await import("../src/sdk/lightning.js");
+  for (const a of ["93.184.215.14", "8.8.8.8", "2606:4700:4700::1111", "::ffff:8.8.8.8", "2001:4860:4860::8888"])
+    assert.equal(isPublicAddress(a), true, a);
+  for (const a of ["127.0.0.1", "::ffff:10.0.0.1", "2001:db8::1", "ff02::1", "", "1.2.3"])
+    assert.equal(isPublicAddress(a), false, a);
+});
+
+test("Lightning Address: an error response body is cancelled, not left unread", async (t) => {
+  const { calls, payees } = addressHost(t, { status: 503 });
+  const { ln, quote } = await setup(t, { node: undefined, payees });
+  assert.deepEqual(await ln.actions.initiate!(await quote(), "mgk_503"), { status: "unavailable" });
+  assert.equal(calls.metadata, 1);
+  assert.equal(calls.cancelled, 1);
+});
+
+test("Lightning Address: min and max sendable must be integers in order before BigInt", async (t) => {
+  for (const [name, pay, status] of [
+    ["negative min", { minSendable: -1 }, "unavailable"],
+    ["zero min", { minSendable: 0 }, "unavailable"],
+    ["fractional min", { minSendable: 1000.5 }, "unavailable"],
+    ["fractional max", { maxSendable: 100000000000.5 }, "unavailable"],
+    ["max below min", { minSendable: 1000, maxSendable: 999 }, "unavailable"],
+    ["string max", { maxSendable: "100000000000" }, "unavailable"],
+    // A large integer bound (above 2^53) is still compared exactly as sent.
+    ["large integer max", { maxSendable: 1e20 }, "pending"],
+  ] as const) {
+    const { payees } = addressHost(t, { pay });
+    const { ln, quote } = await setup(t, { node: undefined, payees });
+    assert.deepEqual(await ln.actions.initiate!(await quote(), "mgk_bounds"), { status }, name);
+  }
+});
+
+test("the invoice encoder, which can mint lnbc for negative tests, is refused in production", () => {
+  const { privateKey } = generateKeyPairSync("ec", { namedCurve: "secp256k1" });
+  const fields = {
+    network: "mainnet" as const,
+    amountMsat: 1000n,
+    timestampSec: 1,
+    expirySec: 60,
+    paymentHash: "00".repeat(32),
+    descriptionHash: "00".repeat(32),
+  };
+  assert.match(encodeInvoice(fields, privateKey), /^lnbc/);
+  const saved = process.env.NODE_ENV;
+  process.env.NODE_ENV = "production";
+  try {
+    assert.throws(() => encodeInvoice(fields, privateKey), /production/);
+  } finally {
+    if (saved === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = saved;
+  }
+});
+
+// PR #22 N3: branches a manual mutation pass found unpinned.
+test("pinned Lightning branches: rate, invoice lifetime, node answers, token shape, LNURL answer", async (t) => {
+  let skew = 0;
+  t.mock.method(Date, "now", () => realNow.call(Date) + skew);
+  // A rate must name a short source, be positive and not come from the future.
+  for (const [name, fx] of [
+    ["long source", { source: "x".repeat(129), centsPerBtc: 654321000, atMs: Date.now() }],
+    ["zero rate", { source: "s", centsPerBtc: 0, atMs: Date.now() }],
+    ["negative rate", { source: "s", centsPerBtc: -5, atMs: Date.now() }],
+    ["future rate", { source: "s", centsPerBtc: 654321000, atMs: Date.now() + 60000 }],
+  ] as const) {
+    const node = simulatedLightningNode();
+    const { ln, quote } = await setup(t, { rate: async () => ({ ...fx, atMs: fx.atMs }) }, node);
+    assert.deepEqual(await ln.actions.initiate!(await quote(), "mgk_rate"), { status: "unavailable" }, name);
+    assert.equal(node.invoices(), 0, name);
+  }
+
+  // An invoice with less than minInvoiceSec left is never offered.
+  const real = simulatedLightningNode();
+  const shortLived: LightningNode = {
+    network: "regtest",
+    pubkey: real.pubkey,
+    addInvoice: async (i) => {
+      await real.addInvoice(i);
+      return {
+        bolt11: encodeInvoice(
+          {
+            network: "regtest",
+            amountMsat: i.amountMsat,
+            timestampSec: Math.floor(Date.now() / 1000),
+            expirySec: 30,
+            paymentHash: sha(i.preimage),
+            descriptionHash: i.descriptionHash.toString("hex"),
+            payee: real.pubkey,
+          },
+          real.privateKey,
+        ),
+      };
+    },
+    lookupInvoice: (h) => real.lookupInvoice(h),
+    cancelInvoice: (h) => real.cancelInvoice(h),
+  };
+  const short = await setup(t, {}, shortLived);
+  assert.deepEqual(await short.ln.actions.initiate!(await short.quote(), "mgk_short"), { status: "rejected" });
+
+  // A node answer settles only when paid in full with a settlement time.
+  for (const [name, answer] of [
+    ["underpaid", (paid: bigint) => ({ state: "settled" as const, amountPaidMsat: paid - 1000n, settledAtMs: Date.now() - 1 })],
+    ["no settle time", (paid: bigint) => ({ state: "settled" as const, amountPaidMsat: paid, settledAtMs: null })],
+  ] as const) {
+    const sim = simulatedLightningNode();
+    let fake = false;
+    const node: LightningNode = {
+      network: "regtest",
+      pubkey: sim.pubkey,
+      addInvoice: (i) => sim.addInvoice(i),
+      lookupInvoice: async (h) => {
+        const r = await sim.lookupInvoice(h);
+        return fake && r ? answer(BigInt(841000)) : r;
+      },
+      cancelInvoice: (h) => sim.cancelInvoice(h),
+    };
+    const s = await setup(t, {}, node);
+    const q = await s.quote();
+    assert.deepEqual(await s.ln.actions.initiate!(q, "mgk_node"), { status: "pending" });
+    fake = true;
+    assert.deepEqual(await s.ln.actions.lookup!(q, "mgk_node"), { status: "pending" }, name);
+  }
+
+  // Token shape: a validly signed token with an extra claim or another
+  // version is refused.
+  const node = simulatedLightningNode();
+  const { ln, quote } = await setup(t, {}, node);
+  const q = await quote();
+  await ln.actions.initiate!(q, "mgk_shape");
+  const ch = (await ln.challenge("mgk_shape"))!;
+  const preimage = node.pay(ch.invoice);
+  const { createHmac } = await import("node:crypto");
+  const tokenKey = createHmac("sha256", SECRET).update("minutegate-ln|token").digest();
+  const resign = (change: (c: Record<string, unknown>) => void) => {
+    const claims = JSON.parse(Buffer.from(ch.token.split(".")[0], "base64url").toString());
+    change(claims);
+    const body = Buffer.from(JSON.stringify(claims)).toString("base64url");
+    return body + "." + createHmac("sha256", tokenKey).update(body).digest("base64url");
+  };
+  const problem = async (quote: Quote, token: string) => {
+    const r = await ln.checkProof(quote, token + ":" + preimage);
+    return r.ok ? "ok" : r.problem;
+  };
+  assert.equal(await problem(q, resign(() => {})), "ok");
+  assert.equal(await problem(q, resign((c) => (c.x = 1))), "token");
+  assert.equal(await problem(q, resign((c) => (c.v = 2))), "token");
+  // The stored invoice is checked again against the frozen hold.
+  const tighter = readQuote({ ...q, expiresAtMs: ch.expiresAtMs - 1000 });
+  assert.equal(await problem(tighter, ch.token), "invoice");
+
+  // LNURL answers: only a payRequest, and a callback without credentials.
+  for (const [name, pay] of [
+    ["tag", { tag: "withdrawRequest" }],
+    ["credentials", { callback: "https://user:pw@pay.host.example/cb/host7" }],
+  ] as const) {
+    const { payees } = addressHost(t, { pay });
+    const s = await setup(t, { node: undefined, payees });
+    assert.deepEqual(await s.ln.actions.initiate!(await s.quote(), "mgk_lnurl"), { status: "unavailable" }, name);
+  }
+
+  // A Lightning Address proof seen after the invoice expired settles at the
+  // last moment it could have been paid, and withdraw no longer waits.
+  const { host, payees } = addressHost(t);
+  const addr = await setup(t, { node: undefined, payees });
+  const aq = await addr.quote();
+  await addr.ln.actions.initiate!(aq, "mgk_after");
+  const ach = (await addr.ln.challenge("mgk_after"))!;
+  const aproof = ach.token + ":" + host.pay(ach.invoice);
+  skew = ach.expiresAtMs - realNow.call(Date) + 5000;
+  assert.deepEqual(await addr.ln.withdraw("mgk_after"), { state: "withdrawn" });
+  const late = await addr.ln.actions.verify!(aq, aproof);
+  assert.equal(late.status, "settled");
+  assert.equal((late as { settledAtMs: number }).settledAtMs, ach.expiresAtMs - 1);
 });

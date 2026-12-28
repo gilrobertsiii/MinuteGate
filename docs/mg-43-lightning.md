@@ -81,7 +81,17 @@ anything it left open at the node before it answers.
 - **`{kind: "address", address, pubkey}`:** a host's Lightning Address
   (LUD-16), pinned to the node key that must sign its invoices. The callback
   must stay on the address's own host. Requests use `redirect: "error"`, no
-  credentials and a timeout. The host's invoice cannot be looked up, so a
+  credentials and a timeout. Before each request the host name is resolved
+  and every address must be public (an SSRF egress check, on by default):
+  loopback, private, link-local and cloud metadata, CGNAT, multicast,
+  reserved and documentation ranges are refused, including IPv4-mapped and
+  NAT64 forms and IP-literal hosts. `resolveHost` replaces the resolver (tests
+  use it); `allowPrivateHosts: true` turns the check off for a local LNURL
+  server in a test network only. The answer's `minSendable` must be a safe
+  integer of at least 1 and `maxSendable` an integer no lower than it.
+  Concurrent starts for one start key in one process share one host request,
+  so the host is asked for one invoice. Once `verify` has seen a valid
+  preimage, `challenge` never shows that invoice again. The host's invoice cannot be looked up, so a
   valid preimage that `verify` saw is recorded in the invoice book, and a
   reconciliation after a lost `verify` answer still settles it. Under D3
   (Gil, Dec 21), a payment with no preimage by the invoice's expiry counts as

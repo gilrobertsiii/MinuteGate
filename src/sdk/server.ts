@@ -35,7 +35,32 @@ export interface ServiceOptions {
   maxReconcileRetries?: number;
   // MG-49 rollback switch: while true, no new quote, attempt or provider
   // start. Verification, reconciliation, events, delivery and refunds go on.
+  // Read on every call and held in this process only: every instance must be
+  // given the same switch, and it must be supplied again after a restart.
   paused?: () => boolean | Promise<boolean>;
+  // MG-51 S1: `approvedBy` and the operator are labels, not identities. The
+  // host must authenticate whoever asks (D3: FanParking approves every
+  // refund). These hooks let it refuse inside the SDK call too; anything but
+  // `true` refuses before any state changes. Default: allow, as before.
+  authorizeRefund?: (ask: {
+    requestKey: string;
+    input: RefundInput;
+  }) => boolean | Promise<boolean>;
+  authorizeOperator?: (ask: {
+    refund: Refund;
+    outcome: "confirmed" | "failed";
+    operator: string;
+  }) => boolean | Promise<boolean>;
+  // MG-51 S2: check an operator's manual reference (the payment hash of
+  // returned sats, a USDC transfer hash) against the node or chain before a
+  // manual review is confirmed. Anything but `true` refuses. Default: none,
+  // the reference is recorded as given. Live Lightning and USDC refunds need
+  // one (docs/pre-live-checklist.md).
+  verifyManualReference?: (ask: {
+    refund: Refund;
+    reference: string;
+    operator: string;
+  }) => boolean | Promise<boolean>;
 }
 // Resolve the session using trusted application code, never the checkout body.
 export async function merchantService(
@@ -51,7 +76,12 @@ export async function merchantService(
     reconcileBaseMs = 5000,
     maxReconcileRetries = 6,
     paused = () => false,
+    authorizeRefund,
+    authorizeOperator,
+    verifyManualReference,
   } = options;
+  for (const hook of [authorizeRefund, authorizeOperator, verifyManualReference])
+    if (hook !== undefined && typeof hook !== "function") throw new Error("Invalid service options");
   const open = async () => {
     if (await paused()) throw new Error("New payments paused");
   };
@@ -190,7 +220,10 @@ export async function merchantService(
     // Start a refund the merchant approved, or resume it by request key. A
     // method that cannot reverse a transfer goes to manual review.
     async refund(input: RefundInput, requestKey: string): Promise<Refund> {
-      let r = await store.requestRefund(tenant, identifier(requestKey), input, Date.now());
+      identifier(requestKey);
+      if (authorizeRefund && (await authorizeRefund({ requestKey, input })) !== true)
+        throw new Error("Refund not authorized");
+      let r = await store.requestRefund(tenant, requestKey, input, Date.now());
       if (r.state !== "requested") return r;
       if (!registry.refundable(r.method))
         return (await store.moveRefund(tenant, r.id, "manual_review", "merchant", Date.now())).refund;
@@ -217,11 +250,22 @@ export async function merchantService(
       const r = await store.refund(tenant, identifier(id));
       if (!r) throw new Error("Unknown refund");
       if (r.state !== "manual_review") throw new Error("Refund not in manual review");
+      if (outcome !== "confirmed" && outcome !== "failed") throw new Error("Invalid outcome");
+      const operator = identifier(evidence?.operator);
+      const reference = identifier(evidence?.reference);
+      if (authorizeOperator && (await authorizeOperator({ refund: r, outcome, operator })) !== true)
+        throw new Error("Operator not authorized");
+      if (
+        outcome === "confirmed" &&
+        verifyManualReference &&
+        (await verifyManualReference({ refund: r, reference, operator })) !== true
+      )
+        throw new Error("Manual reference not verified");
       return (
         await store.moveRefund(tenant, r.id, outcome, "operator", Date.now(), {
           kind: "manual",
-          reference: evidence.reference,
-          operator: evidence.operator,
+          reference,
+          operator,
         })
       ).refund;
     },

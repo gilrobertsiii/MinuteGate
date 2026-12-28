@@ -155,6 +155,7 @@ export async function trace(query: Query, tenant: string, by: { quoteId?: string
       reason: x.reason,
       compensationId: x.compensationId,
       evidence: x.evidence ? { kind: x.evidence.kind, reference: mark(x.evidence.reference) } : null,
+      ...(x.rate ? { rate: x.rate } : {}),
       audit: x.audit,
       createdMs: x.createdMs,
       updatedMs: x.updatedMs,

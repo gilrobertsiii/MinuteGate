@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { identifier, readQuote, type Quote } from "./core.js";
+import { amountMsat } from "./lightning.js";
 import type { Query } from "./store.js";
 
 // MG-51: a refund ledger in mg_refunds (created by migration step 2, so no new
@@ -30,6 +31,19 @@ export interface RefundAudit {
   // A short fingerprint of a reference, never the reference or provider text.
   ref?: string;
 }
+// MG-51 S3 (D3): a Lightning refund pays the USD value in sats at the refund
+// day's rate. The merchant supplies the rate it used; the SDK checks it and
+// records it, with the amount it gives under the MG-43 rounding (up to the
+// whole satoshi, so the payer never gets back less than the USD value).
+export interface RefundRate {
+  // Where the rate came from.
+  source: string;
+  // US cents per bitcoin, a positive integer.
+  centsPerBtc: number;
+  atMs: number;
+}
+// A rate older than this when the refund is requested is not the day's rate.
+export const REFUND_RATE_MAX_AGE_MS = 24 * 3600 * 1000;
 export interface Refund {
   id: string;
   quoteId: string;
@@ -47,13 +61,40 @@ export interface Refund {
   audit: RefundAudit[];
   createdMs: number;
   updatedMs: number;
+  // Lightning only, when the merchant supplied the day's rate (S3).
+  rate?: RefundRate & { amountMsat: string; rounding: "ceil-sat" };
 }
 export interface RefundInput {
   settlementId: string;
   amountMinor: number;
   reason: RefundReason;
+  // A label naming who approved the refund. The SDK cannot authenticate it:
+  // the host does, before calling (or in the authorizeRefund option).
   approvedBy: string;
+  // Lightning refunds: the USD to BTC rate of the refund day (S3).
+  rate?: RefundRate;
 }
+function readRate(rate: unknown, nowMs: number): RefundRate {
+  const r = rate as RefundRate;
+  if (
+    !r ||
+    typeof r !== "object" ||
+    Array.isArray(r) ||
+    Object.keys(r).length !== 3 ||
+    typeof r.source !== "string" ||
+    !r.source ||
+    r.source.length > 128 ||
+    !Number.isSafeInteger(r.centsPerBtc) ||
+    r.centsPerBtc <= 0 ||
+    !Number.isSafeInteger(r.atMs) ||
+    r.atMs > nowMs + 5000 ||
+    nowMs - r.atMs > REFUND_RATE_MAX_AGE_MS
+  )
+    throw new Error("Invalid refund rate");
+  return { source: r.source, centsPerBtc: r.centsPerBtc, atMs: r.atMs };
+}
+const sameRate = (a: RefundRate | undefined, b: RefundRate | undefined) =>
+  !!a && !!b && a.source === b.source && a.centsPerBtc === b.centsPerBtc && a.atMs === b.atMs;
 const fingerprint = (ref: string) =>
   "ref#" + createHash("sha256").update(ref).digest("hex").slice(0, 8);
 export const refundId = (tenant: string, requestKey: string) =>
@@ -98,7 +139,9 @@ export async function requestRefund(
       r.settlementId !== settlementId ||
       r.amountMinor !== input.amountMinor ||
       r.reason !== input.reason ||
-      r.approvedBy !== approvedBy
+      r.approvedBy !== approvedBy ||
+      // A resume may leave the rate out; one it names must be the recorded one.
+      (input.rate !== undefined && !sameRate(input.rate, r.rate))
     )
       throw new Error("Request key conflict");
     if (r.state === "requested") await refuseReversed(query, tenant, r.settlementId);
@@ -116,10 +159,13 @@ export async function requestRefund(
   if (input.reason === "late_payment" && row.state !== "late")
     throw new Error("Not a late settlement");
   const body = JSON.parse(String(row.body)) as { method: string; transactionId: string };
+  const rate = input.rate === undefined ? undefined : readRate(input.rate, nowMs);
+  if (rate && body.method !== "lightning") throw new Error("A rate is for Lightning refunds only");
   const [q] = await query("SELECT body FROM mg_quotes WHERE tenant=? AND id=?", [
     tenant,
     String(row.quote_id),
   ]);
+  if (!q) throw new Error("Unknown quote");
   const quote: Quote = readQuote(JSON.parse(String(q.body)));
   // Every settled result equals the quote price (Registry.check).
   const collected = quote.amountMinor;
@@ -159,6 +205,15 @@ export async function requestRefund(
     audit: [{ atMs: nowMs, state: "requested", actor: "merchant" }],
     createdMs: nowMs,
     updatedMs: nowMs,
+    ...(rate
+      ? {
+          rate: {
+            ...rate,
+            amountMsat: amountMsat(input.amountMinor, rate.centsPerBtc).toString(),
+            rounding: "ceil-sat" as const,
+          },
+        }
+      : {}),
   };
   await query(
     "INSERT INTO mg_refunds (tenant,id,quote_id,state,body,updated_ms) VALUES (?,?,?,?,?,?)",

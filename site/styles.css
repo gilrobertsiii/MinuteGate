@@ -305,6 +305,21 @@ a:hover {
   color: var(--coral-deep);
 }
 
+.hero-copy .btn--ghost,
+.hero-copy .btn--ghost:visited,
+.hero-copy .btn--ghost:hover,
+.hero-copy .btn--ghost:focus,
+.hero-copy .btn--ghost:focus-visible {
+  color: var(--paper);
+  border-color: var(--paper);
+}
+
+.hero-copy > p:has(> .btn) {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem 0.5rem;
+}
+
 .section {
   padding: var(--section-y) 1.25rem;
 }

@@ -41,6 +41,7 @@ jobs:
       - run: npm ci
       # Mock mode only: no PayPal credentials are used or needed in CI.
       - run: npm test
+      - run: node --test test/site-simulator.test.mjs
       - run: npm run quickstart:mock
 
   # Read-only C2PA check: no signing keys or secrets. Self-signed variants

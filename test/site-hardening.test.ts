@@ -128,11 +128,12 @@ test("every page has exactly one CSP header matching its meta CSP", () => {
     assert.ok(meta, `${page} has a meta CSP`);
     for (const path of pagePaths(page)) {
       const header = cspFor(path);
-      // frame-ancestors cannot be delivered by a meta CSP. The existing global
-      // header appends this one fixed directive; the simulator is an exact copy.
-      const isSimulator = path === "/simulator" || path.startsWith("/simulator/");
-      const expected: string = isSimulator ? String(meta[1]) : String(meta[1]) + "; frame-ancestors 'none'";
-      assert.equal(header, expected, `${path}: CSP header exactly matches the expected meta CSP`);
+      // Every page's header must be its meta CSP plus the single header-only
+      // directive frame-ancestors 'none', which browsers ignore in meta tags.
+      const normalize = (policy: string): string[] =>
+        policy.trim().split(";").map((directive) => directive.trim().replace(/\s+/g, " "));
+      const expected: string[] = [...normalize(String(meta[1])), "frame-ancestors 'none'"];
+      assert.deepEqual(normalize(header), expected, `${path}: CSP header must equal the meta CSP plus frame-ancestors 'none'`);
     }
     // Nothing on the page needs inline code or styles.
     assert.doesNotMatch(html, /<script(?![^>]*\ssrc=)[^>]*>/, `${page}: no inline <script>`);
@@ -153,7 +154,9 @@ test("simulator and homepage match disjoint CSP header rules", () => {
     ...readdirSync(join(SITE, "simulator")).map((name) => "/simulator/" + name)
   ]) {
     assert.deepEqual(cspRules(path).map((r) => r.source), [SIMULATOR_CSP_SOURCE], path);
-    cspFor(path);
+    const simulatorMeta = /http-equiv="Content-Security-Policy"\s+content="([^"]+)"/.exec(readText("simulator/index.html"));
+    assert.ok(simulatorMeta, "simulator has a meta CSP");
+    assert.equal(cspFor(path), String(simulatorMeta[1]) + "; frame-ancestors 'none'", path);
     const frames = matchingRules(path).flatMap((r) => r.headers).filter((h) => h.key.toLowerCase() === "x-frame-options");
     assert.deepEqual(frames.map((h) => h.value), ["DENY"], path + ": X-Frame-Options");
   }

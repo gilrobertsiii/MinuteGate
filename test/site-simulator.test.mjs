@@ -94,11 +94,20 @@ test('changing vendors or restarting drops the previous flow', () => {
 
 test('simulator page shows the approved disclaimer, vendor note, and trademark footer', () => {
   const html = readFileSync(new URL('../site/simulator/index.html', import.meta.url), 'utf8');
-  assert.ok(html.includes("<p>The seller and price stay the same. Only the pretend payment changes.</p>\n<p class=\"small\">These payment types are shown for illustration only. MinuteGate doesn't accept or process payments in any of them today. Payment types are shown as examples for this simulation only. This doesn't mean MinuteGate accepts them, or that their owners are partners of MinuteGate or endorse it. Names belong to their owners.</p>\n<div id=\"methods\" class=\"actions\"></div>"));
-  const heading = html.indexOf('<h3 id="playground-heading" tabindex="-1">Replay with another payment type</h3>');
-  const disclaimer = html.indexOf("These payment types are shown for illustration only. MinuteGate doesn't accept or process payments in any of them today. Payment types are shown as examples for this simulation only. This doesn't mean MinuteGate accepts them, or that their owners are partners of MinuteGate or endorse it. Names belong to their owners.");
-  const methods = html.indexOf('<div id="methods"');
-  assert.ok(heading >= 0 && heading < disclaimer && disclaimer < methods);
+  assert.ok(!html.includes("These payment types are shown for illustration only."));
+  assert.ok(!html.includes("MinuteGate doesn't accept or process payments in any of them today."));
+  const disclaimer = html.indexOf("<p class=\"small\">Payment types are shown as examples for this simulation only. This doesn't mean MinuteGate accepts them, or that their owners are partners of MinuteGate or endorse it. Names belong to their owners.</p>");
+  assert.ok(disclaimer >= 0, 'compliance disclaimer is present');
+  assert.equal(html.indexOf("Payment types are shown as examples for this simulation only. This doesn't mean MinuteGate accepts them, or that their owners are partners of MinuteGate or endorse it. Names belong to their owners.", html.indexOf("</p>", disclaimer)), -1, 'compliance disclaimer appears once');
+
+  const playgroundStart = html.indexOf('<section id="playground"');
+  const playgroundEnd = html.indexOf('</section>', playgroundStart);
+  assert.ok(playgroundStart >= 0 && playgroundEnd > playgroundStart);
+  assert.ok(!html.slice(playgroundStart, playgroundEnd).includes("Payment types are shown as examples for this simulation only. This doesn't mean MinuteGate accepts them, or that their owners are partners of MinuteGate or endorse it. Names belong to their owners."));
+  const detailsEnd = html.indexOf('</details>');
+  const backNote = html.indexOf("<p class=\"small\">Back rewinds this demo. It does not refund or reverse a real payment.</p>");
+  assert.ok(detailsEnd >= 0 && playgroundEnd < disclaimer && detailsEnd < disclaimer && disclaimer < backNote);
+  assert.ok(html.includes("<p class=\"small\">Payment types are shown as examples for this simulation only. This doesn't mean MinuteGate accepts them, or that their owners are partners of MinuteGate or endorse it. Names belong to their owners.</p>\n<p class=\"small\">Back rewinds this demo. It does not refund or reverse a real payment.</p>"));
   assert.ok(html.includes("<p class=\"small\">Fictional meter and garage. The FanParking.Space driveway is an example, not a live listing or integration. All prices are examples.</p>"));
   assert.ok(html.includes("<footer><p class=\"small\">PayPal, Venmo and PYUSD are trademarks of their respective owners. USDC is a trademark of Circle Internet Financial. Not affiliated with or endorsed by PayPal, Paxos, or Circle.</p></footer>"));
 });

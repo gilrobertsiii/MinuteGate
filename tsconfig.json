@@ -9,7 +9,7 @@
     "noUncheckedIndexedAccess": false,
     "esModuleInterop": true,
     "skipLibCheck": true,
-    "declaration": false,
+    "declaration": true,
     "types": ["node"]
   },
   "include": ["src", "examples", "test"]

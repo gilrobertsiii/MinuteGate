@@ -3,3 +3,14 @@ dist/
 .env*
 !.env.example
 *.log
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+__pycache__/
+
+# C2PA signing material must never be committed (Security 18978).
+*.pem
+*.key
+
+minutegate-0.1-evidence.json
+handoff/

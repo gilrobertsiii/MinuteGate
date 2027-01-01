@@ -1,0 +1,14 @@
+{
+  "resource": {
+    "success": 200,
+    "wrongReference": "order_not_found",
+    "expired": "reference_expired",
+    "replay": "reference_used"
+  },
+  "sandbox": {
+    "success": 200,
+    "wrongBiller": 404,
+    "expired": 409,
+    "replay": 200
+  }
+}

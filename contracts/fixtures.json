@@ -1,0 +1,98 @@
+{
+  "parking": {
+    "version": "0.2",
+    "environment": "demo",
+    "currency": "USD",
+    "expiresAtMs": 1893501000000,
+    "billerId": "parking-test",
+    "quoteId": "quote-001",
+    "resourceId": "checkout-001",
+    "amountMinor": 5500,
+    "retryUrl": "https://parking.example/api/agent/v1/checkouts/checkout-001",
+    "offers": [
+      {
+        "method": "lightning",
+        "payeeRef": "host-7-ln",
+        "network": "regtest",
+        "asset": "BTC",
+        "conversion": "invoice-rate"
+      },
+      {
+        "method": "usdc",
+        "payeeRef": "host-7-base",
+        "network": "base-test",
+        "asset": "USDC",
+        "conversion": "usd-1-1"
+      }
+    ]
+  },
+  "api": {
+    "version": "0.2",
+    "environment": "demo",
+    "currency": "USD",
+    "expiresAtMs": 1893501000000,
+    "billerId": "api-test",
+    "quoteId": "quote-002",
+    "resourceId": "request-002",
+    "amountMinor": 125,
+    "retryUrl": "https://api.example/checkouts/request-002",
+    "offers": [
+      {
+        "method": "mock",
+        "payeeRef": "api-test-wallet",
+        "network": "loopback",
+        "asset": "USD",
+        "conversion": "identity"
+      }
+    ]
+  },
+  "invalid": [
+    {
+      "version": "0.2",
+      "environment": "demo",
+      "currency": "USD",
+      "expiresAtMs": 1893501000000,
+      "billerId": "parking-test",
+      "quoteId": "quote-001",
+      "resourceId": "checkout-001",
+      "amountMinor": 0,
+      "retryUrl": "https://parking.example/api/agent/v1/checkouts/checkout-001",
+      "offers": [
+        {
+          "method": "lightning",
+          "payeeRef": "host-7-ln",
+          "network": "regtest",
+          "asset": "BTC",
+          "conversion": "invoice-rate"
+        },
+        {
+          "method": "usdc",
+          "payeeRef": "host-7-base",
+          "network": "base-test",
+          "asset": "USDC",
+          "conversion": "usd-1-1"
+        }
+      ]
+    },
+    {
+      "version": "0.3",
+      "environment": "demo",
+      "currency": "USD",
+      "expiresAtMs": 1893501000000,
+      "billerId": "api-test",
+      "quoteId": "quote-002",
+      "resourceId": "request-002",
+      "amountMinor": 125,
+      "retryUrl": "https://api.example/checkouts/request-002",
+      "offers": [
+        {
+          "method": "mock",
+          "payeeRef": "api-test-wallet",
+          "network": "loopback",
+          "asset": "USD",
+          "conversion": "identity"
+        }
+      ]
+    }
+  ]
+}

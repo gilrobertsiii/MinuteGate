@@ -1,7 +1,10 @@
 # MinuteGate
 
-MinuteGate is an open protocol we're publishing under Apache-2.0. Under development;
-payments run in sandbox only for this demo.
+MinuteGate is an Apache-2.0 HTTP 402 protocol and private TypeScript SDK prerelease. All examples use simulated payments or test providers.
+
+- [SDK 0.2 contract and migration guide](docs/sdk-0.2.md) · typed exports, browser approval, merchant quotes, PostgreSQL and SQLite
+- [Release 0.1 lab](docs/release-0.1.md) · two-biller SQLite gate and separate optional Stripe test CLI
+- [Contract fixtures](contracts/) · synthetic API access and parking offers
 
 This repository contains:
 
@@ -27,7 +30,7 @@ The commands above run the whole flow against an in-process PayPal mock, so no a
 needed. **To run against the real PayPal sandbox API** with your own sandbox app credentials and
 a sandbox buyer account, follow section 3 of [QUICKSTART.md](QUICKSTART.md#3-paypal-sandbox-mode).
 
-Payments shown are PayPal sandbox only; no real money moves.
+The PayPal example stores single-use references in memory. The separate SQLite lab persists mock receipts across restarts. Run `npm run verify:0.1` for local evidence and `npm run test:pack` for isolated package checks.
 
 ## Support and payments
 
@@ -43,6 +46,4 @@ Copyright 2026 Gil Roberts.
 
 Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
-The code has no runtime third-party dependencies. Development-only dependencies
-(`typescript`, `@types/node`) are installed by `npm install` and are not included in this
-repository.
+The browser entry points have no runtime dependencies. SQLite users install the optional peer `better-sqlite3`. PostgreSQL applications supply a compatible pool. Use `npm ci` in the source checkout to install the development drivers and test tools.

@@ -34,23 +34,46 @@ export interface PaymentRequired {
   methods: string[];
   /** Name of the header the client retries with. */
   proofHeader: string;
-  /** Set when a retry was rejected; see SPEC.md for the codes. */
+  /**
+   * Set when a retry was rejected; see SPEC.md for the codes. After a code in
+   * REFERENCE_REUSE_CODES the 402 repeats the proof's reference and its
+   * original terms while that reference is still usable (SPEC.md section 4).
+   */
   error?: RejectionCode;
   description?: string;
 }
 
+/**
+ * Rejection codes on a failed retry. `order_not_found` covers every order that
+ * cannot unlock the proof's reference without being bound to it: missing at
+ * PayPal, tagged with another reference, or already used for another reference.
+ * One code for all of these keeps a client from learning whether someone
+ * else's order id exists (S-MG-8). Servers before this change also sent
+ * `reference_mismatch` and `order_reused` for those cases.
+ */
 export type RejectionCode =
   | "malformed_proof"
   | "unknown_reference"
   | "reference_expired"
   | "reference_used"
   | "order_not_found"
-  | "order_reused"
-  | "reference_mismatch"
   | "amount_mismatch"
   | "currency_mismatch"
   | "not_captured"
   | "paypal_unavailable";
+
+/**
+ * Codes after which the reference named in the proof is offered again while it
+ * is still usable; after any other code a new reference is issued.
+ * `amount_mismatch` and `currency_mismatch` are not here: the client keys its
+ * PayPal create-order request id on the reference, so a corrected order needs
+ * a new reference or PayPal would hand back the wrong order again.
+ */
+export const REFERENCE_REUSE_CODES: readonly RejectionCode[] = [
+  "order_not_found",
+  "not_captured",
+  "paypal_unavailable",
+];
 
 export interface PaymentProof {
   reference: string;

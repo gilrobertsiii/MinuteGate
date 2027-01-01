@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { initialState, transition, project } from '../site/simulator/model.mjs';
 import { VENDORS, METHODS } from '../site/simulator/fixtures.mjs';
@@ -89,4 +90,30 @@ test('changing vendors or restarting drops the previous flow', () => {
     assert.equal(project(changed).transcript.length, 1);
     assert.deepEqual(transition(old, { type: 'RESTART' }), initialState());
   }
+});
+
+test('simulator page shows the approved disclaimer, vendor note, and trademark footer', () => {
+  const html = readFileSync(new URL('../site/simulator/index.html', import.meta.url), 'utf8');
+  assert.ok(html.includes("<p>The seller and price stay the same. Only the pretend payment changes.</p>\n<p class=\"small\">These payment types are shown for illustration only. MinuteGate doesn't accept or process payments in any of them today. Payment types are shown as examples for this simulation only. This doesn't mean MinuteGate accepts them, or that their owners are partners of MinuteGate or endorse it. Names belong to their owners.</p>\n<div id=\"methods\" class=\"actions\"></div>"));
+  const heading = html.indexOf('<h3 id="playground-heading" tabindex="-1">Replay with another payment type</h3>');
+  const disclaimer = html.indexOf("These payment types are shown for illustration only. MinuteGate doesn't accept or process payments in any of them today. Payment types are shown as examples for this simulation only. This doesn't mean MinuteGate accepts them, or that their owners are partners of MinuteGate or endorse it. Names belong to their owners.");
+  const methods = html.indexOf('<div id="methods"');
+  assert.ok(heading >= 0 && heading < disclaimer && disclaimer < methods);
+  assert.ok(html.includes("<p class=\"small\">Fictional meter and garage. The FanParking.Space driveway is an example, not a live listing or integration. All prices are examples.</p>"));
+  assert.ok(html.includes("<footer><p class=\"small\">PayPal, Venmo and PYUSD are trademarks of their respective owners. USDC is a trademark of Circle Internet Financial. Not affiliated with or endorsed by PayPal, Paxos, or Circle.</p></footer>"));
+});
+
+test('simulator labels quotes and declined and unverified outcomes as a simulation', () => {
+  const ui = readFileSync(new URL('../site/simulator/ui.mjs', import.meta.url), 'utf8');
+  assert.ok(ui.includes("declined: 'Pretend payment declined'"));
+  assert.ok(ui.includes("unverified: 'Simulated payment not verified'"));
+  assert.ok(ui.includes("quoteEl.textContent = quote ? 'Demo quote: ' + prices.format(quote.amountCents / 100) +"));
+
+  const pending = run(select('meter'), next, next, approve);
+  const declined = project(run(select('meter'), next, next, { type: 'DECLINE' }));
+  assert.equal(declined.stage, 'declined');
+  assert.equal(declined.transcript.at(-1).label, 'Pretend payment declined');
+  const unverified = project(transition(pending, { type: 'VERIFY', outcome: 'unverified' }));
+  assert.equal(unverified.stage, 'unverified');
+  assert.equal(unverified.transcript.at(-1).label, 'Simulated payment not verified');
 });

@@ -11,8 +11,8 @@ const headings = {
   approval: '3 of 5 · Approve pretend payment',
   verification: '4 of 5 · Verify payment',
   parked: '5 of 5 · Demo parking pass',
-  declined: 'Payment declined',
-  unverified: 'Payment not verified'
+  declined: 'Pretend payment declined',
+  unverified: 'Simulated payment not verified'
 };
 let state = initialState();
 let choosingMethod = false;
@@ -60,7 +60,7 @@ function render() {
 
   const quoteEl = $('quote');
   quoteEl.hidden = !quote;
-  quoteEl.textContent = quote ? prices.format(quote.amountCents / 100) +
+  quoteEl.textContent = quote ? 'Demo quote: ' + prices.format(quote.amountCents / 100) +
     ' upfront · ' + quote.minutes + ' minutes · ' + vendor.name : '';
   const passEl = $('pass');
   passEl.hidden = !pass;

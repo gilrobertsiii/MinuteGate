@@ -98,7 +98,7 @@ function transcriptFor(path, vendor, method, quote) {
         result.push(row('You', app, 'Pretend payment declined', 'No demo pass issued.'));
         break;
       case 'unverified':
-        result.push(row(seller, app, 'Payment not verified', 'The simulated amount did not match the quote. No demo pass issued.'));
+        result.push(row(seller, app, 'Simulated payment not verified', 'The simulated amount did not match the quote. No demo pass issued.'));
         break;
     }
   }

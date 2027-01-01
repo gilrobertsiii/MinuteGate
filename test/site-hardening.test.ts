@@ -254,3 +254,46 @@ test("home page keeps Grok captions, JPEG fallbacks, picture variants, and foote
     assert.match(html, new RegExp(`type="image/webp"[\\s\\S]{0,400}srcset="images/${stem}-`));
   }
 });
+
+test("trailingSlash permanently redirects /simulator to /simulator/", () => {
+  const config = JSON.parse(readText("vercel.json")) as {
+    trailingSlash?: boolean;
+    redirects?: unknown[];
+    routes?: unknown[];
+  };
+  assert.equal(config.trailingSlash, true);
+  assert.equal(config.redirects, undefined, "no conflicting redirects");
+  assert.equal(config.routes, undefined, "no conflicting routes");
+  const destination = "/simulator" + "/";
+  assert.ok(existsSync(join(SITE, destination, "index.html")));
+  assert.ok(destination.endsWith("/"));
+});
+
+test("/simulator, its redirect destination, and all other pages match security header rules", () => {
+  const baseline = globalHeaders();
+  for (const page of htmlPages()) {
+    const meta = /http-equiv="Content-Security-Policy"\s+content="([^"]+)"/.exec(readText(page));
+    assert.ok(meta, page + " has a meta CSP");
+    for (const path of pagePaths(page)) {
+      const values = (key: string): string[] =>
+        matchingRules(path).flatMap((r) => r.headers)
+          .filter((h) => h.key.toLowerCase() === key)
+          .map((h) => h.value);
+      for (const [key, value] of baseline) {
+        assert.deepEqual(values(key), [value], path + ": " + key);
+      }
+      assert.equal(values("x-frame-options")[0], "DENY", path);
+      assert.deepEqual(values("content-security-policy"), [String(meta[1]) + "; frame-ancestors 'none'"], path);
+    }
+  }
+  const simulatorMeta = /http-equiv="Content-Security-Policy"\s+content="([^"]+)"/.exec(readText("simulator/index.html"));
+  assert.ok(simulatorMeta);
+  for (const path of [
+    "/simulator",
+    "/simulator/",
+    "/simulator/index.html",
+    ...readdirSync(join(SITE, "simulator")).map((name) => "/simulator/" + name)
+  ]) {
+    assert.equal(cspFor(path), String(simulatorMeta[1]) + "; frame-ancestors 'none'", path);
+  }
+});

@@ -20,11 +20,59 @@ function readText(rel: string): string {
   return readFileSync(join(SITE, rel), "utf8");
 }
 
-function globalHeaders(): Map<string, string> {
+const GLOBAL_SOURCE = "/(.*)";
+const GLOBAL_CSP_SOURCE = "/((?!simulator(?:/|$)).*)";
+const SIMULATOR_CSP_SOURCE = "/simulator((?:/.*)?)";
+
+function headerRules(): HeaderRule[] {
   const config = JSON.parse(readText("vercel.json")) as { headers?: HeaderRule[] };
-  const rule = (config.headers ?? []).find((r) => r.source === "/(.*)");
+  return config.headers ?? [];
+}
+
+function globalHeaders(): Map<string, string> {
+  const rule = headerRules().find((r) => r.source === GLOBAL_SOURCE);
   assert.ok(rule, "vercel.json has a headers rule for /(.*)");
   return new Map(rule.headers.map((h) => [h.key.toLowerCase(), h.value]));
+}
+
+// Vercel applies every matching header rule. Unknown patterns fail the test
+// rather than being silently treated as non-matching.
+function matchingRules(path: string): HeaderRule[] {
+  return headerRules().filter((rule) => {
+    assert.ok(
+      [GLOBAL_SOURCE, GLOBAL_CSP_SOURCE, SIMULATOR_CSP_SOURCE].includes(rule.source),
+      `unsupported header source pattern: ${rule.source}`
+    );
+    return new RegExp("^" + rule.source + "$").test(path);
+  });
+}
+
+function cspRules(path: string): HeaderRule[] {
+  return matchingRules(path).filter((rule) =>
+    rule.headers.some((h) => h.key.toLowerCase() === "content-security-policy")
+  );
+}
+
+function cspFor(path: string): string {
+  const values: string[] = [];
+  for (const rule of matchingRules(path)) {
+    for (const h of rule.headers) {
+      if (h.key.toLowerCase() === "content-security-policy") values.push(h.value);
+    }
+  }
+  assert.equal(values.length, 1, `${path} has exactly one CSP header`);
+  return values[0]!;
+}
+
+function pagePaths(page: string): string[] {
+  const normalized = page.split("\\").join("/");
+  const direct = "/" + normalized;
+  if (normalized === "index.html") return ["/", direct];
+  if (normalized.endsWith("/index.html")) {
+    const dir = direct.slice(0, -"index.html".length);
+    return [dir, dir.slice(0, -1), direct];
+  }
+  return [direct];
 }
 
 function parseCsp(value: string): Map<string, string> {
@@ -63,7 +111,7 @@ test("vercel.json sets the required security headers", () => {
 });
 
 test("header CSP blocks framing and inline code", () => {
-  const value = globalHeaders().get("content-security-policy");
+  const value = cspFor("/");
   assert.ok(value, "Content-Security-Policy header is set");
   const csp = parseCsp(value);
   assert.equal(csp.get("frame-ancestors"), "'none'");
@@ -71,22 +119,60 @@ test("header CSP blocks framing and inline code", () => {
   assert.ok(!value.includes("'unsafe-eval'"), "no 'unsafe-eval'");
 });
 
-test("header CSP is at least as strict as every page's meta CSP", () => {
-  const header = parseCsp(globalHeaders().get("content-security-policy") ?? "");
+test("every page has exactly one CSP header matching its meta CSP", () => {
   const pages = htmlPages();
   assert.ok(pages.length >= 7, "found the site pages");
   for (const page of pages) {
     const html = readText(page);
     const meta = /http-equiv="Content-Security-Policy"\s+content="([^"]+)"/.exec(html);
     assert.ok(meta, `${page} has a meta CSP`);
-    for (const [name, sources] of parseCsp(meta[1])) {
-      assert.equal(header.get(name), sources, `${page}: ${name} matches the header`);
+    for (const path of pagePaths(page)) {
+      const header = cspFor(path);
+      // frame-ancestors cannot be delivered by a meta CSP. The existing global
+      // header appends this one fixed directive; the simulator is an exact copy.
+      const isSimulator = path === "/simulator" || path.startsWith("/simulator/");
+      const expected: string = isSimulator ? String(meta[1]) : String(meta[1]) + "; frame-ancestors 'none'";
+      assert.equal(header, expected, `${path}: CSP header exactly matches the expected meta CSP`);
     }
     // Nothing on the page needs inline code or styles.
     assert.doesNotMatch(html, /<script(?![^>]*\ssrc=)[^>]*>/, `${page}: no inline <script>`);
     assert.doesNotMatch(html, /<style[\s>]/, `${page}: no <style> block`);
     assert.doesNotMatch(html, /\sstyle="/, `${page}: no style attribute`);
     assert.doesNotMatch(html, /\son[a-z]+="/, `${page}: no inline event handler`);
+  }
+});
+
+test("simulator and homepage match disjoint CSP header rules", () => {
+  assert.deepEqual(cspRules("/simulator/").map((r) => r.source), [SIMULATOR_CSP_SOURCE]);
+  assert.deepEqual(cspRules("/").map((r) => r.source), [GLOBAL_CSP_SOURCE]);
+
+  for (const path of [
+    "/simulator",
+    "/simulator/",
+    "/simulator/index.html",
+    ...readdirSync(join(SITE, "simulator")).map((name) => "/simulator/" + name)
+  ]) {
+    assert.deepEqual(cspRules(path).map((r) => r.source), [SIMULATOR_CSP_SOURCE], path);
+    cspFor(path);
+    const frames = matchingRules(path).flatMap((r) => r.headers).filter((h) => h.key.toLowerCase() === "x-frame-options");
+    assert.deepEqual(frames.map((h) => h.value), ["DENY"], path + ": X-Frame-Options");
+  }
+  for (const path of ["/", "/index.html", "/docs/", "/404.html", "/styles.css", "/simulators", "/simulator-other"]) {
+    assert.deepEqual(cspRules(path).map((r) => r.source), [GLOBAL_CSP_SOURCE], path);
+  }
+});
+
+test("no CSP header contains unsafe inline code, eval, or a wildcard source", () => {
+  const policies = headerRules().flatMap((rule) =>
+    rule.headers.filter((h) =>
+      ["content-security-policy", "content-security-policy-report-only"].includes(h.key.toLowerCase())
+    ).map((h) => ({ source: rule.source, value: h.value }))
+  );
+  assert.ok(policies.length > 0, "CSP headers are set");
+  for (const { source, value } of policies) {
+    assert.ok(!value.toLowerCase().includes("'unsafe-inline'"), `${source}: no 'unsafe-inline'`);
+    assert.ok(!value.toLowerCase().includes("'unsafe-eval'"), `${source}: no 'unsafe-eval'`);
+    assert.ok(!value.split(/[\s;,]+/).includes("*"), `${source}: no bare * source`);
   }
 });
 
